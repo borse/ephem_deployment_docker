@@ -680,6 +680,10 @@ class Review:
         if not supers:
             return
         found = set()
+        # The override's own file never counts as the method it hooks (on the target it can hold the older
+        # version of the same override). Any other file does, the developer's own modules included: a mail
+        # mixin's super() lands on the same module's helpdesk_ticket.py (cmp_ticket, 2026-11-29).
+        own_files = {name: {path for path, _line, _label in places} for name, places in supers.items()}
         refs = [(self.git, self.tgt_sha)]
         if self.args.core and os.path.isdir(self.args.core):
             refs.append((Git(self.args.core), 'HEAD'))
@@ -691,9 +695,8 @@ class Review:
                     parts = line.split(':', 3)
                     if len(parts) < 4:
                         continue
-                    mod = module_of(parts[1])
                     m = re.search(pat, parts[3])
-                    if m and (g is not self.git or mod not in self.mine):
+                    if m and (g is not self.git or parts[1] not in own_files[m.group(1)]):
                         found.add(m.group(1))
         missing = [n for n in supers if n not in found]
         odoo_found, odoo_checked = self._odoo_defines(missing)
@@ -709,11 +712,16 @@ class Review:
         if not names:
             return set(), True
         pat = 'def (%s)\\(' % '|'.join(re.escape(n) for n in names)
+        # The marker proves the Odoo source was found: grep's "no match" and a missing docker (the WSL stub
+        # when Docker Desktop is off) both exit 1, and an empty answer then read as "Odoo defines none of them".
         script = ('d=$(python3 -c "import odoo,os;print(os.path.dirname(odoo.__file__))" 2>/dev/null) && '
-                  'grep -rhoE "%s" "$d" --include=*.py' % pat)
+                  'echo ODOO_SOURCE_FOUND && grep -rhoE "%s" "$d" --include=*.py' % pat)
         for container in self.args.odoo_container:
-            r = subprocess.run(['docker', 'exec', container, 'sh', '-c', script], capture_output=True, text=True)
-            if r.returncode in (0, 1) and 'No such container' not in r.stderr and 'Error' not in r.stderr:
+            try:
+                r = subprocess.run(['docker', 'exec', container, 'sh', '-c', script], capture_output=True, text=True)
+            except OSError:
+                break
+            if r.returncode in (0, 1) and 'ODOO_SOURCE_FOUND' in r.stdout:
                 return {m.group(1) for m in re.finditer(r'def (\w+)\(', r.stdout)}, True
         self.notes.append('Odoo source not reachable (no running instance container): dead-super findings are unverified.')
         return set(), False
