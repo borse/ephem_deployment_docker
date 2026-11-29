@@ -5,6 +5,7 @@ Reads git only. No checkout, no merge, no fetch: nothing is written to the
 repository. Who owns what lives in owners.ini next to this file.
 
 Examples, from the ephem-deploy folder:
+  python3 scripts/merge-review/merge_review.py -i 1          # the clone's current branch against 18_ephem_2
   python3 scripts/merge-review/merge_review.py -i 1 origin/18_emt_v2
   python3 scripts/merge-review/merge_review.py -i 1 origin/18_ephem_2_cmp_all --db ephem_1
   python3 scripts/merge-review/merge_review.py --repo odca3/ephem_uganda --target main origin/main
@@ -33,6 +34,8 @@ from collections import Counter, defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEPLOY_ROOT = os.path.dirname(os.path.dirname(HERE))
+# integration branch a review compares against when no branch is named
+DEFAULT_TARGET = '18_ephem_2'
 
 SEV_ORDER = {'high': 0, 'medium': 1, 'low': 2, 'info': 3}
 TEXT_EXT = ('.py', '.xml', '.csv', '.js', '.scss', '.css', '.html', '.json', '.txt', '.cfg', '.conf',
@@ -238,6 +241,8 @@ class Review:
     # ---------------------------------------------------------- refs
     def resolve_refs(self):
         g, a = self.git, self.args
+        if not a.source:
+            self.default_source()
         self.source = a.source
         self.src_sha = g.sha(a.source)
         if not self.src_sha:
@@ -264,6 +269,40 @@ class Review:
             fh = os.path.join(a.repo, fh)
         self.fetch_age = (time.time() - os.path.getmtime(fh)) if fh and os.path.exists(fh) else None
 
+    def default_source(self):
+        """No branch named: the clone's current branch, against DEFAULT_TARGET unless --target says otherwise."""
+        g, a = self.git, self.args
+        cur = g.run('symbolic-ref', '--short', '-q', 'HEAD', check=False).strip()
+        if not cur:
+            sys.exit('the clone is on a detached HEAD: name the branch to review')
+        a.target = a.target or DEFAULT_TARGET
+        if cur in (a.target, 'origin/' + a.target):
+            sys.exit('the clone is on %s itself: name the branch to review' % cur)
+        a.source = cur
+        self.notes.append('No branch named: reviewing the clone\'s current branch %s against %s.' % (cur, a.target))
+        # the developer may have pushed since the last pull: review origin's copy when only it moved
+        osha, lsha = g.sha('origin/' + cur), g.sha(cur)
+        if osha and lsha and osha != lsha:
+            only_origin = int(g.run('rev-list', '--count', '%s..origin/%s' % (cur, cur)).strip() or 0)
+            only_local = int(g.run('rev-list', '--count', 'origin/%s..%s' % (cur, cur)).strip() or 0)
+            if only_origin and not only_local:
+                a.source = 'origin/' + cur
+                self.notes.append('origin/%s has %d commits the local branch lacks: reviewing origin\'s copy '
+                                  '(the clone itself still serves the older local one).' % (cur, only_origin))
+
+    def find_merge(self):
+        """When every commit of the branch is already in the target: the merge commit that brought it in."""
+        g = self.git
+        if self.src_sha == self.tgt_sha:
+            return {'how': 'same commit'}
+        merges = g.run('log', '--ancestry-path', '--merges', '--reverse', '--format=%H',
+                       '%s..%s' % (self.src_sha, self.tgt_sha), check=False).split()
+        for m in merges:
+            if (g.ok('merge-base', '--is-ancestor', self.src_sha, m + '^2')
+                    and not g.ok('merge-base', '--is-ancestor', self.src_sha, m + '^1')):
+                return dict(self.commit_info(m), how='merge')
+        return {'how': 'fast forward or through another branch'}
+
     def commit_info(self, sha):
         out = self.git.run('log', '-1', '--format=%h%x1f%ci%x1f%an%x1f%s', sha).strip().split('\x1f')
         return {'sha': out[0], 'date': out[1][:16], 'author': out[2], 'subject': out[3]}
@@ -281,6 +320,7 @@ class Review:
                                      'subject': parts[5]})
         self.target_ahead = int(self.git.run('rev-list', '--count',
                                              '%s..%s' % (self.base, self.tgt_sha)).strip() or 0)
+        self.already_merged = self.find_merge() if not self.commits else None
 
     def pick_profile(self):
         profiles = self.owners['profiles']
@@ -1056,7 +1096,7 @@ class Review:
             'overlap': self.overlap, 'conflicts': self.conflicts, 'update': self.update_mods,
             'tests': self.test_mods, 'installed': {k: sorted(v) if v is not None else None
                                                    for k, v in self.installed.items()},
-            'commits': self.commits, 'notes': self.notes,
+            'commits': self.commits, 'notes': self.notes, 'already_merged': self.already_merged,
         }
 
     def print_text(self):
@@ -1074,6 +1114,14 @@ class Review:
             p('%-13s %s  %s  %s  %s' % (label, c['sha'], c['date'], c['author'], short(c['subject'], 70)))
         p('Commits       %d on the branch only, %d on the target since the base.'
           % (len(self.commits), self.target_ahead))
+        m = self.already_merged
+        if m:
+            p('Already in    every commit of %s is in %s, nothing new to merge or review.' % (self.source, self.target))
+            if m['how'] == 'merge':
+                p('              brought in by %s  %s  %s' % (m['sha'], m['date'], short(m['subject'], 70)))
+                p('              to review what that merge brought: --target %s^1 %s^2' % (m['sha'], m['sha']))
+            else:
+                p('              (%s)' % m['how'])
         if self.fetch_age is not None:
             p('Last fetch    %s ago%s' % (ago(self.fetch_age),
                                          ' (origin refs may be stale: ask the user to fetch)' if self.fetch_age > 6 * 3600 else ''))
@@ -1211,10 +1259,13 @@ class Review:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    ap.add_argument('source', help='the branch to review, e.g. origin/18_emt_v2')
+    ap.add_argument('source', nargs='?',
+                    help='the branch to review, e.g. origin/18_emt_v2 (default: the clone\'s current branch, '
+                         'against %s)' % DEFAULT_TARGET)
     ap.add_argument('-i', '--instance', help='1, 2 or 3: use odcaN/ePHEM-core')
     ap.add_argument('--repo', help='path of the git clone (default: odca1/ePHEM-core, or the -i instance)')
-    ap.add_argument('--target', help='branch it would merge into (default: the clone\'s current branch)')
+    ap.add_argument('--target', help='branch it would merge into (default: the clone\'s current branch, '
+                                     'or %s when no source is named)' % DEFAULT_TARGET)
     ap.add_argument('--dev', help='owners.ini profile to judge against (default: guessed from branch and authors)')
     ap.add_argument('--owners', default=os.path.join(HERE, 'owners.ini'))
     ap.add_argument('--core', help='an ePHEM-core clone, to resolve hooks when reviewing another repository')
