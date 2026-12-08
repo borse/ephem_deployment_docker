@@ -46,11 +46,11 @@ stack_init "$INSTANCE" || { echo -e "${RED}✗${NC} $STACK_ERROR"; exit 1; }
 # A query that fails (a table an older database lacks) reports and moves on:
 # the rest of the check still runs.
 psql_db() {  # psql_db DB SQL: a readable table, no pager
-    compose exec -T db psql -U "$DB_USER" -d "$1" -P pager=off -P footer=off -c "$2" </dev/null \
+    db_exec psql -U "$DB_USER" -d "$1" -P pager=off -P footer=off -c "$2" </dev/null \
         || echo -e "  ${YELLOW}!${NC} query failed on $1"
 }
 psql_val() {  # psql_val DB SQL: one bare value
-    compose exec -T db psql -U "$DB_USER" -d "$1" -t -A -c "$2" </dev/null 2>/dev/null | tr -d '\r' || true
+    db_exec psql -U "$DB_USER" -d "$1" -t -A -c "$2" </dev/null 2>/dev/null | tr -d '\r' || true
 }
 
 heading() { echo ""; echo -e "${CYAN}${BOLD}$1${NC}"; }

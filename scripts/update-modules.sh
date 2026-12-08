@@ -78,9 +78,11 @@ EPHEM_ROOT="$SCRIPT_DIR"
 # shellcheck source=stack-lib.sh
 source "$SCRIPT_DIR/scripts/stack-lib.sh"
 
-DB_PASS=$(env_get POSTGRES_PASSWORD)
+PASS_KEY=POSTGRES_PASSWORD
+if db_external; then PASS_KEY=DB_PASSWORD; fi
+DB_PASS=$(env_get "$PASS_KEY")
 if [ -z "$DB_PASS" ]; then
-    echo -e "${RED}✗${NC} Cannot read POSTGRES_PASSWORD from .env"
+    echo -e "${RED}✗${NC} Cannot read $PASS_KEY from .env"
     exit 1
 fi
 
@@ -423,7 +425,7 @@ declare -A DB_MODULES=()  # database -> its own module list (changed mode)
 FP_DONE=false
 
 db_sql() {  # db_sql DB SQL → rows, one per line ('' on any error)
-    compose exec -T db psql -U "$DB_USER" -d "$1" -t -A -q -c "$2" </dev/null 2>/dev/null | tr -d '\r' || true
+    db_exec psql -U "$DB_USER" -d "$1" -t -A -q -c "$2" </dev/null 2>/dev/null | tr -d '\r' || true
 }
 
 dir_fingerprint() {  # every file but compiled Python, in a fixed order

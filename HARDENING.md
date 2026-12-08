@@ -206,6 +206,72 @@ scanner will and will not find.
   `docker compose logs --no-color nginx > nginx.log`. For longer keeping,
   send them to another machine.
 
+## 5d. The database on another server
+
+Only when setup was answered "On another server" (`SERVER_DATABASE=external`
+in `.env`; README → Where the database is).
+
+**Check first how the connection is protected**: `grep '^DB_SSLMODE=' .env`.
+A production server should say `verify-full`:
+
+- `verify-full` (the default, and what an empty or unknown value means):
+  TLS with the certificate checked on every connection, against the
+  authority file in `db-client/ca.crt`. An unencrypted connection, a
+  certificate from another authority or for another name: no connection at
+  all.
+- `require`: TLS, certificate not checked. Nobody reads along, but a
+  machine on the network that takes the database server's address (a
+  compromised machine on the same network segment is enough) is not told
+  apart, sees everything and can ask for the password. Close it with the
+  server's certificate file, a self signed one will do: `bash setup.sh`,
+  first protection.
+- `disable`: no encryption. Acceptable only for two servers alone on a
+  network. Refused when the database server's address is a public one.
+
+The two weaker ones are named at every check and on the status screen, and
+none of the three falls back to less by itself. What the ePHEM server
+enforces whatever the choice, with no setting to turn it off:
+
+- **A role that is not an administrator**: `LOGIN` and `CREATEDB` only. A
+  superuser, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`, or a member of the
+  roles that read every table or the server's files is refused.
+- **A check before Odoo starts**, repeated by the Security check of
+  `bash manage.sh` and at any time with `bash scripts/external-db.sh check`.
+  With the certificate checked it also reports the day that certificate
+  expires (a warning from 30 days before: once expired, Odoo cannot connect
+  at all). A change of address, role, password or protection in setup counts
+  only once the check has passed with it; until then, and when the run is
+  stopped, the server keeps what it worked with.
+- **Its own databases only**: lists, backups, restores and deletes never
+  reach a database another role owns on that server.
+
+What the database server has to hold, which is its administrator's part
+(`bash scripts/external-db.sh request` prints it as one page with this
+server's address filled in):
+
+- PostgreSQL listening on a **private address** only, port 5432 open in the
+  firewall to the **ePHEM server's address only**. Never on the internet:
+  the check warns when the address is a public one.
+- `ssl = on`, TLS 1.2 or later, a certificate that names what ePHEM
+  connects to. Its private key never leaves that server; ePHEM needs only
+  the public authority file. A self signed certificate is fine (README has
+  the one command).
+- One line in `pg_hba.conf` for the role, and no wider one:
+  `hostssl  all  ROLE  EPHEM_SERVER_ADDRESS/32  scram-sha-256`.
+  `hostssl` refuses a connection without TLS on the server's side as well.
+  `all` databases is needed: ePHEM creates its databases itself and listens
+  on the one named `postgres` for its live updates. A line limited to one
+  database is the usual reason the chat stops working on a split setup.
+- The superuser of that server logs in locally only.
+- No connection pooler in transaction mode in between (it breaks the live
+  updates), and no timeout that closes idle sessions.
+- Its own backups of the whole server, off that machine. ePHEM's nightly
+  backup still runs from the ePHEM server (dumps of its databases plus the
+  uploaded files, which never leave the ePHEM server).
+
+Keep both machines in the same site and on the same private network: a page
+makes hundreds of queries, and the check reports the time each one takes.
+
 ## 6. Backups that survive the server
 
 `scripts/backup.sh` runs nightly via cron (README → Backups). Three
@@ -240,6 +306,9 @@ ps aux | grep '[o]doo' | grep -c -- --db_password
 # The app's database role must not be a superuser (expect superuser=f)
 docker compose exec db psql -U odoo -d postgres -c \
   "SELECT rolname, rolsuper FROM pg_roles WHERE rolname = 'odoo';"
+# Database on another server instead (section 5d): the connection, the
+# certificate, the role and the chat path in one go (expect "fit for ePHEM")
+bash scripts/external-db.sh check
 
 # Nobody gets a certificate for a name that is not yours (expect a failed
 # handshake, no certificate printed), nor by IP address

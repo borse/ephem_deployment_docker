@@ -189,15 +189,15 @@ pick_db() {  # pick_db [PROMPT]
 }
 
 db_exists() {  # call valid_db_name or existing_db_name first
-    [ "$(compose exec -T db psql -U "$DB_USER" -d postgres -t -A -c \
+    [ "$(db_exec psql -U "$DB_USER" -d postgres -t -A -c \
         "SELECT 1 FROM pg_database WHERE datname = '$1';" \
         </dev/null 2>/dev/null | tr -d '\r')" = "1" ]
 }
 
 list_dbs_sized() {
-    compose exec -T db psql -U "$DB_USER" -d postgres -t -A -c \
+    db_exec psql -U "$DB_USER" -d postgres -t -A -c \
         "SELECT datname || '  (' || pg_size_pretty(pg_database_size(datname)) || ')'
-           FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres')
+           FROM pg_database WHERE $(db_list_where)
           ORDER BY datname;" </dev/null 2>/dev/null | tr -d '\r'
 }
 
@@ -248,8 +248,8 @@ snapshot_create() {  # snapshot_create DBNAME
     TS=$(date +%Y%m%d_%H%M%S)
     DIR="$BACKUP_DIR/${DB}_${TS}"
 
-    if [ "$(svc_state db)" != "running" ]; then
-        echo -e "  ${RED}✗${NC} The database container is not running — start it first ($(services_hint))."
+    if [ "$(db_state)" != "running" ]; then
+        echo -e "  ${RED}✗${NC} $(db_down_text "$(services_hint)")"
         return 1
     fi
     # 700: a snapshot holds a database dump and its filestore.
@@ -260,7 +260,7 @@ snapshot_create() {  # snapshot_create DBNAME
     echo -e "  ${CYAN}→${NC} Snapshot: backups/${DIR##*/}/"
 
     if db_exists "$DB"; then
-        if ! compose exec -T db pg_dump -U "$DB_USER" "$DB" </dev/null | gzip > "$DIR/database.sql.gz" \
+        if ! db_exec pg_dump -U "$DB_USER" "$DB" </dev/null | gzip > "$DIR/database.sql.gz" \
            || ! gzip -t "$DIR/database.sql.gz" 2>/dev/null; then
             echo -e "  ${RED}✗${NC} pg_dump failed or produced a corrupt file — snapshot discarded."
             rm -rf "$DIR"
@@ -544,10 +544,10 @@ age_unpack() {  # age_unpack AGEFILE
 # has already confirmed, and taken the operator through the three warnings if
 # this overwrites anything.
 snapshot_restore() {  # snapshot_restore SQL_FILE TAR_FILE SRC_NAME TARGET_DB
-    local SQLF="$1" TARF="$2" SRC="$3" TGT="$4" LOG errs mods rc CAT dirs pick
+    local SQLF="$1" TARF="$2" SRC="$3" TGT="$4" LOG errs mods rc CAT dirs pick roles
 
-    if [ "$(svc_state db)" != "running" ]; then
-        echo -e "  ${RED}✗${NC} The database container is not running — start it first ($(services_hint))."
+    if [ "$(db_state)" != "running" ]; then
+        echo -e "  ${RED}✗${NC} $(db_down_text "$(services_hint)")"
         return 1
     fi
 
@@ -559,7 +559,7 @@ snapshot_restore() {  # snapshot_restore SQL_FILE TAR_FILE SRC_NAME TARGET_DB
         echo -e "  ${CYAN}→${NC} Creating database '$TGT'"
         # template0: the cluster's template1 may carry local additions that
         # would collide with objects in the dump.
-        if ! compose exec -T db psql -U "$DB_USER" -d postgres -c \
+        if ! db_exec psql -U "$DB_USER" -d postgres -c \
              "CREATE DATABASE \"$TGT\" WITH TEMPLATE template0 ENCODING 'UTF8';" </dev/null; then
             echo -e "  ${RED}✗${NC} Could not create '$TGT' — nothing was restored."
             return 1
@@ -568,16 +568,21 @@ snapshot_restore() {  # snapshot_restore SQL_FILE TAR_FILE SRC_NAME TARGET_DB
         CAT=cat; [ "${SQLF##*.}" = "gz" ] && CAT="gunzip -c"
         LOG=$(mktemp)
         rc=0
-        $CAT "$SQLF" | compose exec -T db psql -U "$DB_USER" -q -d "$TGT" >"$LOG" 2>&1 || rc=$?
-        errs=$(grep -c '^ERROR' "$LOG" 2>/dev/null || true)
+        $CAT "$SQLF" | db_exec psql -U "$DB_USER" -q -d "$TGT" >"$LOG" 2>&1 || rc=$?
+        errs=$(restore_error_count "$LOG")
         # psql exits 0 on a dump that produced errors, so trust the data, not
         # the exit code: an Odoo database with no ir_module_module is broken.
-        mods=$(compose exec -T db psql -U "$DB_USER" -d "$TGT" -t -A -c \
+        mods=$(db_exec psql -U "$DB_USER" -d "$TGT" -t -A -c \
                "SELECT count(*) FROM ir_module_module;" </dev/null 2>/dev/null | tr -d '\r')
         if ! printf '%s' "$mods" | grep -Eq '^[1-9][0-9]*$'; then
             echo -e "  ${RED}✗${NC} Restore failed — '$TGT' has no ir_module_module rows (psql exit $rc)."
             echo "     psql output kept at: $LOG"
             return 1
+        fi
+        roles=$(restore_foreign_roles "$LOG")
+        if [ -n "$roles" ]; then
+            echo -e "  ${CYAN}→${NC} The dump was made under another role name ($roles), which this database server"
+            echo "     does not have: everything in it now belongs to $DB_USER, the role ePHEM uses here."
         fi
         if [ "${errs:-0}" -gt 0 ]; then
             echo -e "  ${YELLOW}!${NC} Loaded, but psql reported $errs error line(s): $LOG"
@@ -650,7 +655,7 @@ snapshot_restore() {  # snapshot_restore SQL_FILE TAR_FILE SRC_NAME TARGET_DB
 }
 
 db_size() {  # "" when the database does not exist
-    compose exec -T db psql -U "$DB_USER" -d postgres -t -A -c \
+    db_exec psql -U "$DB_USER" -d postgres -t -A -c \
         "SELECT pg_size_pretty(pg_database_size('$1'));" </dev/null 2>/dev/null | tr -d '\r'
 }
 filestore_size() {  # "" when there is no filestore for this database
@@ -717,10 +722,10 @@ confirm_destructive() {  # confirm_destructive DBNAME db|filestore|both [delete|
 
 drop_database() {  # drop_database DBNAME
     echo -e "  ${CYAN}→${NC} Disconnecting sessions, then DROP DATABASE \"$1\""
-    compose exec -T db psql -U "$DB_USER" -d postgres -c \
+    db_exec psql -U "$DB_USER" -d postgres -c \
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
           WHERE datname = '$1' AND pid <> pg_backend_pid();" </dev/null >/dev/null 2>&1
-    if compose exec -T db psql -U "$DB_USER" -d postgres -c "DROP DATABASE \"$1\";" </dev/null; then
+    if db_exec psql -U "$DB_USER" -d postgres -c "DROP DATABASE \"$1\";" </dev/null; then
         echo -e "  ${GREEN}✓${NC} Database '$1' dropped."
         return 0
     fi
@@ -1762,7 +1767,7 @@ basemap_valid_name() {  # the same rule Odoo applies before serving a file
 }
 
 basemap_of_db() {  # basemap_of_db DB: the file the database uses, empty for OpenFreeMap
-    compose exec -T db psql -U "$DB_USER" -d "$1" -t -A -c \
+    db_exec psql -U "$DB_USER" -d "$1" -t -A -c \
         "SELECT value FROM ir_config_parameter WHERE key = '$BASEMAP_PARAM';" \
         </dev/null 2>/dev/null | tr -d '\r'
 }
@@ -1918,7 +1923,7 @@ basemap_use() {  # basemap_use [FILE]
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, write_uid = 1, write_date = EXCLUDED.write_date;"
     fi
     echo -e "  ${CYAN}→${NC} psql -d $db: $([ "$file" = "-" ] && echo "delete $BASEMAP_PARAM" || echo "set $BASEMAP_PARAM = $file")"
-    if ! compose exec -T db psql -U "$DB_USER" -d "$db" -v ON_ERROR_STOP=1 -q -c "$sql" </dev/null >/dev/null; then
+    if ! db_exec psql -U "$DB_USER" -d "$db" -v ON_ERROR_STOP=1 -q -c "$sql" </dev/null >/dev/null; then
         echo -e "  ${RED}✗${NC} Could not write $BASEMAP_PARAM in $db: is it an ePHEM database?"
         return 1
     fi
@@ -2167,7 +2172,11 @@ menu_security() {
         *)       echo -e "  ${YELLOW}!${NC} backups/ is open to other users (mode $MODE_BITS): chmod 700 backups" ;;
     esac
     PGP=$(env_get POSTGRES_PASSWORD); ADM=$(env_get POSTGRES_ADMIN_PASSWORD); MST=$(env_get ODOO_ADMIN_PASSWORD)
-    if [ -z "$ADM" ] || [ "$ADM" = "$PGP" ]; then
+    if db_external; then
+        # The password that counts is the role's on the other server; that
+        # server's superuser is its administrator's, not known here.
+        PGP=$(env_get DB_PASSWORD)
+    elif [ -z "$ADM" ] || [ "$ADM" = "$PGP" ]; then
         echo -e "  ${YELLOW}!${NC} the database superuser shares the application's password: run bash setup.sh (it sets its own)"
     else
         echo -e "  ${GREEN}✓${NC} the database superuser has a password of its own"
@@ -2202,8 +2211,14 @@ menu_security() {
         && echo -e "  ${GREEN}✓${NC} no backup decryption key on this server" \
         || echo -e "  ${YELLOW}!${NC} a backup decryption key is on this server (${KEYS% }): move it to a vault, it opens every backup"
     echo ""
+    if db_external; then
+        # The database is on another server: nothing of it can be read from a
+        # container here, so the check asks that server (and changes nothing).
+        bash "$EPHEM_ROOT/scripts/external-db.sh" check || true
+        echo ""
+    fi
     echo -e "${BOLD}Isolation between the containers:${NC}"
-    if [ "$(svc_state db)" = running ]; then
+    if ! db_external && [ "$(svc_state db)" = running ]; then
         local HBA
         HBA=$(compose exec -T db psql -U postgres -d postgres -Atc \
             "SELECT count(*) FROM pg_hba_file_rules WHERE type = 'host' AND 'postgres' = ANY(user_name) AND auth_method = 'reject'" \
@@ -2475,7 +2490,8 @@ menu_service() {
     echo -e "${CYAN}${BOLD}Services — start / stop / restart${NC}"
     echo ""
     printf "  Odoo: %s      Database: %s      nginx: %s\n" \
-        "$(svc_state "$ODOO_SVC")" "$(svc_state db)" "$(svc_state nginx)"
+        "$(svc_state "$ODOO_SVC")" "$(db_state)" "$(svc_state nginx)"
+    db_external && echo "  The database is on another server ($(db_host)): it is not started or stopped from here."
     echo ""
     echo -e "  ${YELLOW}!${NC} While Odoo is stopped every tenant on this server is offline"
     echo "     (visitors get '502 Bad Gateway' from nginx). Sessions survive a"
@@ -2545,15 +2561,15 @@ menu_service() {
         *) invalid_choice; return 0 ;;
     esac
     echo ""
-    echo "  Now: Odoo $(svc_state "$ODOO_SVC"), database $(svc_state db), nginx $(svc_state nginx)"
+    echo "  Now: Odoo $(svc_state "$ODOO_SVC"), database $(db_state), nginx $(svc_state nginx)"
 }
 
 # ── 13.2) Databases — backup / restore / delete ─
 menu_db_admin() {
     echo -e "${CYAN}${BOLD}Databases${NC}"
     echo ""
-    if [ "$(svc_state db)" != "running" ]; then
-        echo -e "  ${RED}✗${NC} The database container is not running — start it first ($(services_hint))."
+    if [ "$(db_state)" != "running" ]; then
+        echo -e "  ${RED}✗${NC} $(db_down_text "$(services_hint)")"
         return 1
     fi
     echo -e "  ${BOLD}In PostgreSQL:${NC}"
@@ -2590,7 +2606,7 @@ menu_db_admin() {
 # The statement goes to the Odoo shell on stdin, never on a command line.
 # The fingerprint (never the stored value itself) tells whether it changed.
 db_admin_fingerprint() {  # db_admin_fingerprint DB
-    compose exec -T db psql -U "$DB_USER" -d "$1" -Atc \
+    db_exec psql -U "$DB_USER" -d "$1" -Atc \
         "SELECT md5(password) FROM res_users WHERE login = 'admin'" </dev/null 2>/dev/null | tr -d '[:space:]' || true
 }
 
@@ -3385,7 +3401,7 @@ menu_modules_local() {
                 echo -e "  ${RED}✗${NC} No module found under $ADDONS_NAME/."
                 return 1
             fi
-            MODS=$(compose exec -T db psql -U "$DB_USER" -d "$db" -t -A -c \
+            MODS=$(db_exec psql -U "$DB_USER" -d "$db" -t -A -c \
                 "SELECT string_agg(name, ',' ORDER BY name) FROM ir_module_module
                   WHERE state = 'installed' AND name IN ($names);" \
                 </dev/null 2>/dev/null | tr -d '\r')

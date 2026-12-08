@@ -1,3 +1,92 @@
+# Updating an Existing Server (December 2026: the database can be on another server)
+
+A change of the deploy scripts only: no image, no data, no module update.
+**A server that updates and changes no answer runs exactly as before**, on
+its own database container.
+
+What it delivers:
+
+1. **A second question in Server deploy**: "Where is the database?" On this
+   server in ePHEM's own container (as today), or on another PostgreSQL
+   server. It works with each of the three ways in (direct, nginx, behind
+   another machine's nginx). Saved as `SERVER_DATABASE` in `.env`.
+2. **On another server it is safe unless you choose otherwise.** By
+   default every connection is TLS with the server's certificate checked
+   (`verify-full`); a self signed certificate is enough. Two weaker
+   protections can be chosen on purpose (encrypted without the check, or no
+   encryption between two servers alone on a network), and are then named
+   at every check. Whatever the choice, the role may not be an administrator
+   there, and Odoo starts only after that server has passed a check. A
+   refused check, or a setup run stopped halfway, leaves the server running
+   as it was.
+3. **Chat and live updates are tested, not assumed.** The check sends a
+   real notification through that server and waits for it, so the three
+   things that break the chat on a split setup are caught before Odoo
+   starts: a `pg_hba.conf` line limited to one database, a connection pooler
+   in transaction mode, and idle connections dropped by a firewall (ePHEM
+   now sends a keepalive every minute on them).
+4. **The menus, backups and updates do not care where the database is.**
+   With the database elsewhere they list, back up, restore and delete only
+   the databases ePHEM's own role owns, never another system's.
+5. **Restores read cleaner.** A dump made under another role name, or by a
+   newer `pg_dump` than the server, used to end with "psql reported N error
+   line(s)" although nothing was wrong. Those two cases are now said in one
+   plain line and no longer counted as errors.
+
+Full description: README → Where the database is. For its administrator:
+HARDENING.md, section 5d.
+
+## Steps (run on each server)
+
+```bash
+cd ~/ephem-deploy
+git pull
+```
+
+Nothing else, unless you want the database elsewhere. Then:
+
+```bash
+bash scripts/external-db.sh request   # the page to send to that server's administrator:
+                                      # what ePHEM needs there (HARDENING.md, section 5d)
+# once that server is ready and you hold its certificate authority file:
+bash manage.sh        # d (Databases), open each database, s: a snapshot of each
+bash setup.sh         # 1 (Server deploy), keep the way in, then 2 for the database
+bash manage.sh        # d, then r: restore each snapshot; it lands on the other server
+```
+
+Setup lists the databases that would be left behind and goes on only when
+you type the word it asks for. It needs Docker Compose 2.24 or later and
+says so otherwise.
+
+## Verify afterwards
+
+```bash
+# Where this server's database is (expect local, or external if you moved it)
+grep '^SERVER_DATABASE=' .env || echo local
+
+# With the database on another server: expect "fit for ePHEM", and
+# verify-full on a production server
+bash scripts/external-db.sh check
+grep '^DB_SSLMODE=' .env
+
+# Everything else, in one place
+bash manage.sh        # v (Status and checks), then c (Security check)
+```
+
+Then open ePHEM in two browsers as two users and send a chat message from
+one: it must appear in the other without a reload.
+
+## Rolling back
+
+```bash
+bash setup.sh         # 1, then "On this server" for the database
+```
+
+The database container comes back with what it held (its volume,
+`postgres-data`, is never deleted), and the databases on the other server
+stay there. To go back to the scripts of before: `git checkout <previous
+commit>`, on a server whose database is in its own container.
+
 # Updating an Existing Server (November 2026: app image 1.0.6)
 
 A new release of both images, `borrs/ephem:1.0.6` and

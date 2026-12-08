@@ -39,7 +39,20 @@ CYAN="${CYAN:-\033[0;36m}"
 BOLD="${BOLD:-\033[1m}"
 NC="${NC:-\033[0m}"
 
-dc() { docker compose -f "$EPHEM_ROOT/docker-compose.yml" "$@"; }
+# The base file, and the override only when it carries the settings of a
+# database on another server (SERVER_DATABASE=external). nginx with the
+# database in its own container has no override, and one left behind by a
+# direct or demo install, which switches nginx off, is ignored as before.
+# With the database elsewhere the override is part of the stack: without it
+# a plain "up -d nginx" would start the local db container again and recreate
+# Odoo on it.
+dc() {
+    if grep -q '^      PGSSLMODE: ' "$EPHEM_ROOT/docker-compose.override.yml" 2>/dev/null; then
+        docker compose -f "$EPHEM_ROOT/docker-compose.yml" -f "$EPHEM_ROOT/docker-compose.override.yml" "$@"
+    else
+        docker compose -f "$EPHEM_ROOT/docker-compose.yml" "$@"
+    fi
+}
 
 # Domains, certificates and the nginx config mean nothing on a server where
 # nginx does not run: Odoo reached directly on 8069 (SERVER_ACCESS=direct in

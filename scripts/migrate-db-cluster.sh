@@ -35,6 +35,13 @@ compose() { docker compose -f "$SCRIPT_DIR/docker-compose.yml" "$@"; }
 # (grep exits 1 on no match, which set -e would treat as fatal).
 env_get() { grep "^$1=" .env 2>/dev/null | cut -d'=' -f2- | xargs || true; }
 
+# This rebuilds the cluster of ePHEM's own database container. A database on
+# another server is that server's to administer.
+if [ "$(env_get SERVER_DATABASE)" = external ] && [ "$(env_get EPHEM_MODE)" = server ]; then
+    echo "The database is on another server (SERVER_DATABASE=external): there is no cluster to migrate here." >&2
+    exit 1
+fi
+
 APP_ROLE="$(env_get POSTGRES_USER)"; APP_ROLE="${APP_ROLE:-odoo}"
 APP_PASS="$(env_get POSTGRES_PASSWORD)"
 TS=$(date +%Y%m%d_%H%M%S)

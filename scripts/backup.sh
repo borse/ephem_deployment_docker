@@ -81,9 +81,11 @@ else
 fi
 
 # Get list of all Odoo databases
-DATABASES=$(compose exec -T db psql -U "$DB_USER" -d postgres -t -A -c \
-    "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres');" \
-    | tr -d '\r')
+# With the database on another server: the ones ePHEM's role owns, never a
+# database of another system that server holds (db_list_where, stack-lib.sh).
+DATABASES=$(db_exec psql -U "$DB_USER" -d postgres -t -A -c \
+    "SELECT datname FROM pg_database WHERE $(db_list_where);" \
+    </dev/null | tr -d '\r')
 
 if [ -z "$DATABASES" ]; then
     echo "[$TIMESTAMP] No databases found to back up."
@@ -112,7 +114,7 @@ while IFS= read -r DB; do
     fi
     echo "[$TIMESTAMP] Backing up database: $DB"
     # </dev/null: the list of names is this loop's input, pg_dump must not read it.
-    compose exec -T db pg_dump -U "$DB_USER" -d "$DB" </dev/null | gzip > "$DEST/${DB}_${TIMESTAMP}.sql.gz"
+    db_exec pg_dump -U "$DB_USER" -d "$DB" </dev/null | gzip > "$DEST/${DB}_${TIMESTAMP}.sql.gz"
     echo "[$TIMESTAMP] Done: $DB"
 done <<< "$DATABASES"
 
@@ -140,8 +142,11 @@ fi
 # snapshots, because .env and odoo.conf contain passwords.
 if [ -n "$AGE_RECIPIENT" ]; then
     CONF_FILES=()
+    # db-client/ca.crt: with the database on another server, the certificate
+    # authority this server checks that one against.
     for f in .env odoo.conf odoo-*.conf docker-compose.yml docker-compose.override.yml \
-             docker-compose.dev-multi.yml .dev-instances nginx/active.conf nginx/default.conf; do
+             docker-compose.dev-multi.yml .dev-instances nginx/active.conf nginx/default.conf \
+             db-client/ca.crt; do
         [ -f "$SCRIPT_DIR/$f" ] && CONF_FILES+=("$f")
     done
     tar -czf "$DEST/config_${TIMESTAMP}.tar.gz" -C "$SCRIPT_DIR" "${CONF_FILES[@]}"

@@ -72,7 +72,7 @@ echo ""
 # ── Check source database exists ─────────────
 echo "Checking source database..."
 
-DB_EXISTS=$(compose exec -T db \
+DB_EXISTS=$(db_exec \
     psql -U "$DB_USER" -d postgres -t -A -c \
     "SELECT 1 FROM pg_database WHERE datname = '$SOURCE_DB';" 2>/dev/null | tr -d '\r')
 
@@ -80,9 +80,9 @@ if [ "$DB_EXISTS" != "1" ]; then
     echo -e "${RED}✗${NC} Database '$SOURCE_DB' does not exist."
     echo ""
     echo "Available databases:"
-    compose exec -T db \
+    db_exec \
         psql -U "$DB_USER" -d postgres -t -A -c \
-        "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres');" 2>/dev/null | tr -d '\r'
+        "SELECT datname FROM pg_database WHERE $(db_list_where);" 2>/dev/null | tr -d '\r'
     echo ""
     exit 1
 fi
@@ -92,7 +92,7 @@ echo -e "${GREEN}✓${NC} Source database '$SOURCE_DB' found"
 # ── Check for conflicts ──────────────────────
 CONFLICTS=()
 for TARGET_DB in "${TARGET_DBS[@]}"; do
-    EXISTS=$(compose exec -T db \
+    EXISTS=$(db_exec \
         psql -U "$DB_USER" -d postgres -t -A -c \
         "SELECT 1 FROM pg_database WHERE datname = '$TARGET_DB';" 2>/dev/null | tr -d '\r')
 
@@ -118,10 +118,10 @@ if [ ${#CONFLICTS[@]} -gt 0 ]; then
     # Drop conflicting databases
     for c in "${CONFLICTS[@]}"; do
         echo "Dropping '$c'..."
-        compose exec -T db \
+        db_exec \
             psql -U "$DB_USER" -d postgres -c \
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$c' AND pid <> pg_backend_pid();" > /dev/null 2>&1
-        compose exec -T db \
+        db_exec \
             psql -U "$DB_USER" -d postgres -c "DROP DATABASE \"$c\";" > /dev/null 2>&1
     done
 fi
@@ -129,7 +129,7 @@ fi
 # ── Disconnect users from source ─────────────
 echo ""
 echo "Preparing source database..."
-compose exec -T db \
+db_exec \
     psql -U "$DB_USER" -d postgres -c \
     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$SOURCE_DB' AND pid <> pg_backend_pid();" > /dev/null 2>&1
 
@@ -141,7 +141,7 @@ FAILED=0
 for TARGET_DB in "${TARGET_DBS[@]}"; do
     echo -n "Creating '$TARGET_DB' from '$SOURCE_DB'... "
 
-    if compose exec -T db \
+    if db_exec \
         psql -U "$DB_USER" -d postgres -c \
         "CREATE DATABASE \"$TARGET_DB\" WITH TEMPLATE \"$SOURCE_DB\" OWNER \"$DB_USER\";" > /dev/null 2>&1; then
         echo -e "${GREEN}✓${NC}"
@@ -186,9 +186,9 @@ if [ $FAILED -gt 0 ]; then
 fi
 echo ""
 echo "Databases on this server:"
-compose exec -T db \
+db_exec \
     psql -U "$DB_USER" -d postgres -t -A -c \
-    "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres') ORDER BY datname;" 2>/dev/null | tr -d '\r' | sed 's/^/  /'
+    "SELECT datname FROM pg_database WHERE $(db_list_where) ORDER BY datname;" 2>/dev/null | tr -d '\r' | sed 's/^/  /'
 echo ""
 
 if [ $SUCCEEDED -gt 0 ] && [ "$EPHEM_MODE" = server ]; then

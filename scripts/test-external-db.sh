@@ -1,0 +1,360 @@
+#!/bin/bash
+# ──────────────────────────────────────────────
+# ePHEM: database on another server, checks (developer machine, not the server)
+#
+# Three parts, all in throwaway containers on a network of their own
+# (10.78.0.0/24); nothing of a running stack is touched.
+#
+#  1. The override file. server_override_write for the six combinations of
+#     the way in (nginx, direct, proxy) and the place of the database (local,
+#     external), each rendered by docker compose itself: which services are
+#     left, what the Odoo container is given, that it no longer waits for a
+#     db service.
+#
+#  2. The check (scripts/external-db-check.py) against a real PostgreSQL with
+#     TLS, standing in for the other server: accepted when everything is
+#     right, and refused for each thing it must refuse: a certificate from
+#     another authority, a certificate for another name, a server without
+#     TLS, a wrong password, an administrator role, a role that cannot create
+#     databases, a pg_hba.conf that lets the role into one database only, and
+#     a PgBouncer in transaction mode (the two that break the chat).
+#
+#  3. The small pieces: the list of databases leaves out the ones of other
+#     roles, a restore log is counted without its two kinds of harmless line
+#     (a newer pg_dump's transaction_timeout, a dump made under another role).
+#
+# Needs: docker, openssl, python3; images borrs/ephem (the app image),
+# postgres:16-alpine and edoburu/pgbouncer (pulled if missing).
+# Usage: bash scripts/test-external-db.sh          (about a minute)
+#        EPHEM_TEST_IMAGE=borrs/ephem:1.0.6 bash scripts/test-external-db.sh
+# ──────────────────────────────────────────────
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+IMAGE="${EPHEM_TEST_IMAGE:-borrs/ephem:latest}"
+NET=ephem-extdb-test
+PG=ephem-extdb-test-pg
+PLAIN=ephem-extdb-test-plain
+BOUNCER=ephem-extdb-test-bouncer
+SELF=ephem-extdb-test-self
+PG_IP=10.78.0.10; PLAIN_IP=10.78.0.11; BOUNCER_IP=10.78.0.12; SELF_IP=10.78.0.13
+NAME=db.ephem.test
+PW=test_only_0123456789abcdef
+
+T="$(mktemp -d)"
+cleanup() {
+    docker rm -f "$PG" "$PLAIN" "$BOUNCER" "$SELF" >/dev/null 2>&1
+    docker network rm "$NET" >/dev/null 2>&1
+    rm -rf "$T"
+}
+trap cleanup EXIT
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS + 1)); printf '  \033[0;32m✓\033[0m %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
+has() { grep -qF -- "$2" <<< "$1"; }
+
+# shellcheck source=stack-lib.sh
+source "$REPO/scripts/stack-lib.sh"
+set +e
+
+# ── 1. The override file ──────────────────────
+echo "Override file, rendered by docker compose"
+P="$T/proj"; mkdir -p "$P"
+cp "$REPO/docker-compose.yml" "$P/"
+cat > "$P/.env" << ENV
+POSTGRES_PASSWORD=$PW
+ODOO_ADMIN_PASSWORD=$PW
+EPHEM_MODE=server
+DB_HOST=$NAME
+DB_HOST_IP=$PG_IP
+DB_PORT=5433
+DB_ROLE=ephem_app
+DB_PASSWORD=another_$PW
+PROXY_BIND_HOST=10.1.2.3
+DIRECT_PORT=8070
+ENV
+render() {  # render ACCESS DATABASE → one line of facts about what compose makes of it
+    ( EPHEM_ROOT="$P"; cd "$P" || exit 1
+      rm -f docker-compose.override.yml
+      set_env_key SERVER_DATABASE "$2"
+      server_override_write "$1" "$2" >/dev/null 2>&1
+      files=(-f docker-compose.yml); [ -f docker-compose.override.yml ] && files+=(-f docker-compose.override.yml)
+      docker compose "${files[@]}" config --format json 2>"$T/render.err" | python3 -I -c '
+import json, sys
+try:
+    c = json.load(sys.stdin)
+except ValueError:
+    print("RENDER FAILED"); sys.exit(0)
+o = c["services"]["odoo"]; e = o.get("environment", {})
+ports = sorted("%s:%s>%s" % (p.get("host_ip", ""), p.get("published", ""), p.get("target", "")) for p in o.get("ports", []))
+same = e.get("PASSWORD") == e.get("PGPASSWORD") and e.get("USER") == (e.get("PGUSER") or e.get("USER"))
+print("services=%s deps=%s host=%s port=%s pghost=%s ssl=%s ca=%s role=%s other_password=%s keepalive=%s hosts=%s mount=%s ports=%s" % (
+    "," + ",".join(sorted(c["services"])) + ",", ",".join(sorted(o.get("depends_on", {}))) or "none",
+    e.get("HOST"), e.get("PORT"), e.get("PGHOST"), e.get("PGSSLMODE"), e.get("PGSSLROOTCERT"),
+    e.get("USER"), same and str(e.get("PASSWORD", "")).startswith("another_"),
+    o.get("sysctls", {}).get("net.ipv4.tcp_keepalive_time"), ",".join(o.get("extra_hosts", [])) or "none",
+    any(v.get("target") == "/etc/ephem-db-client" and v.get("read_only") for v in o.get("volumes", [])),
+    ",".join(ports) or "none"))' )
+}
+for access in nginx direct proxy; do
+    out="$(render "$access" local)"
+    if has "$out" "deps=db " && has "$out" "host=db " && has "$out" "ssl=None" && has "$out" ",db," \
+       && has "$out" "role=odoo other_password=False"; then
+        ok "$access + local: Odoo waits for its own db container, its own role and password, no TLS settings"
+    else
+        bad "$access + local: $out $(head -2 "$T/render.err" 2>/dev/null)"
+    fi
+    out="$(render "$access" external)"
+    if has "$out" "deps=none " && has "$out" "host=$NAME port=5433 pghost=$NAME ssl=verify-full ca=/etc/ephem-db-client/ca.crt" \
+       && has "$out" "keepalive=60" && has "$out" "mount=True" && has "$out" "hosts=$NAME" && ! has "$out" ",db," \
+       && has "$out" "role=ephem_app other_password=True"; then
+        ok "$access + external: no db service, Odoo on $NAME:5433 as DB_ROLE with DB_PASSWORD, verify-full, the authority file, keepalives"
+    else
+        bad "$access + external: $out $(head -2 "$T/render.err" 2>/dev/null)"
+    fi
+    case "$access" in
+        nginx)  has "$out" ",nginx," && has "$out" "ports=none" && ok "nginx + external: nginx stays, Odoo publishes no port" || bad "nginx + external: $out" ;;
+        direct) ! has "$out" ",nginx," && has "$out" "ports=0.0.0.0:8070>8069" && ok "direct + external: nginx off, Odoo on port 8070" || bad "direct + external: $out" ;;
+        proxy)  ! has "$out" ",nginx," && has "$out" "10.1.2.3:8069>8069" && has "$out" "10.1.2.3:8072>8072" && ok "proxy + external: nginx off, both ports on the one address" || bad "proxy + external: $out" ;;
+    esac
+done
+# The certificate is the recommended protection, not the only one (DB_SSLMODE).
+for mode in require disable; do
+    ( EPHEM_ROOT="$P"; set_env_key DB_SSLMODE "$mode" )
+    out="$(render nginx external)"
+    if has "$out" "ssl=$mode ca=None" && has "$out" "mount=False" && has "$out" "keepalive=60" && ! has "$out" ",db,"; then
+        ok "DB_SSLMODE=$mode: PGSSLMODE $mode, no authority file, nothing mounted"
+    else
+        bad "DB_SSLMODE=$mode: $out $(head -2 "$T/render.err" 2>/dev/null)"
+    fi
+done
+( EPHEM_ROOT="$P"; set_env_key DB_SSLMODE prefer )
+out="$(render nginx external)"
+has "$out" "ssl=verify-full ca=/etc/ephem-db-client/ca.crt" && has "$out" "mount=True" \
+    && ok "a DB_SSLMODE that is none of the three (prefer) means the strictest, verify-full" \
+    || bad "DB_SSLMODE=prefer: $out"
+( EPHEM_ROOT="$P"; set_env_key DB_SSLMODE "" )
+( EPHEM_ROOT="$P"; cd "$P" && server_override_write nginx local >/dev/null 2>&1; [ ! -e docker-compose.override.yml ] ) \
+    && ok "nginx + local: no override file left" || bad "nginx + local leaves an override file"
+( EPHEM_ROOT="$P"; cd "$P" && echo "services: {}" > docker-compose.override.yml \
+  && server_override_write direct external >/dev/null 2>&1 && grep -q '^services: {}$' docker-compose.override.yml.bak ) \
+    && ok "a hand written override is kept as .bak before it is replaced" || bad "a hand written override was lost"
+( EPHEM_ROOT="$P"; set_env_key EPHEM_MODE dev; set_env_key SERVER_DATABASE external; [ "$(server_database)" = local ] ) \
+    && ok "developer and demo modes are local whatever SERVER_DATABASE says" || bad "a developer stack would follow SERVER_DATABASE=external"
+
+# ── 2. The check, against a real server ───────
+echo; echo "The check, against a PostgreSQL with TLS (throwaway containers)"
+for img in "$IMAGE" postgres:16-alpine edoburu/pgbouncer:latest; do
+    docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null 2>&1 \
+        || { bad "image $img is not here and could not be pulled"; echo; echo "$PASS passed, $FAIL failed"; exit 1; }
+done
+mkdir -p "$T/ca" "$T/other" "$T/pg" "$T/client" "$T/wrongca" "$T/bouncer" "$T/self" "$T/selfca"
+cert() {  # cert DIR DAYS: a server certificate for $NAME signed by the authority in $T/ca
+    openssl req -newkey rsa:2048 -nodes -keyout "$1/server.key" -out "$1/server.csr" -subj "/CN=$NAME" >/dev/null 2>&1
+    printf 'subjectAltName=DNS:%s,IP:%s\n' "$NAME" "$PG_IP" > "$1/ext"
+    openssl x509 -req -in "$1/server.csr" -CA "$T/ca/ca.crt" -CAkey "$T/ca/ca.key" -CAcreateserial \
+        -days "$2" -extfile "$1/ext" -out "$1/server.crt" >/dev/null 2>&1
+}
+openssl req -x509 -newkey rsa:2048 -nodes -days 400 -subj "/CN=ePHEM test authority" \
+    -keyout "$T/ca/ca.key" -out "$T/ca/ca.crt" >/dev/null 2>&1
+openssl req -x509 -newkey rsa:2048 -nodes -days 400 -subj "/CN=Another authority" \
+    -keyout "$T/other/ca.key" -out "$T/other/ca.crt" >/dev/null 2>&1
+cert "$T/pg" 400
+cert "$T/bouncer" 9
+cp "$T/ca/ca.crt" "$T/client/ca.crt"; cp "$T/other/ca.crt" "$T/wrongca/ca.crt"
+# The simplest server there is: one self signed certificate, made in one
+# command, no authority. The certificate itself is then the authority file.
+openssl req -x509 -newkey rsa:2048 -nodes -days 400 -subj "/CN=$NAME" -addext "subjectAltName=DNS:$NAME" \
+    -keyout "$T/self/server.key" -out "$T/self/server.crt" >/dev/null 2>&1
+cp "$T/self/server.crt" "$T/selfca/ca.crt"
+printf 'local    all  all                    trust\nhostssl  all  all  10.78.0.0/24      scram-sha-256\n' > "$T/self/pg_hba.conf"
+printf '[options]\ndb_sslmode = verify-full\n' > "$T/odoo.conf"
+printf '[options]\nlist_db = False\n' > "$T/odoo-plain.conf"
+printf '[options]\ndb_sslmode = require\n' > "$T/odoo-require.conf"
+printf '[options]\ndb_sslmode = disable\n' > "$T/odoo-disable.conf"
+hba() {  # hba DATABASES: what the role may connect to
+    cat > "$T/pg/pg_hba.conf" << HBA
+local    all  all                    trust
+hostssl  $1   all  10.78.0.0/24      scram-sha-256
+HBA
+    docker exec "$PG" psql -U postgres -qAtc "SELECT pg_reload_conf()" >/dev/null 2>&1
+}
+cat > "$T/bouncer/pgbouncer.ini" << INI
+[databases]
+* = host=$PG_IP port=5432
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 5432
+auth_type = plain
+auth_file = /etc/pgb/userlist.txt
+pool_mode = POOLMODE
+client_tls_sslmode = require
+client_tls_key_file = /etc/pgb/server.key
+client_tls_cert_file = /etc/pgb/server.crt
+server_tls_sslmode = require
+INI
+printf '"ephem_app" "%s"\n' "$PW" > "$T/bouncer/userlist.txt"
+chmod -R a+rX "$T"
+
+docker network create --subnet 10.78.0.0/24 "$NET" >/dev/null 2>&1 || { bad "could not create the test network"; }
+hba all
+docker run -d --name "$PG" --network "$NET" --ip "$PG_IP" -e POSTGRES_PASSWORD="$PW" -v "$T/pg:/certs:ro" \
+    postgres:16-alpine sh -c 'cp /certs/server.crt /certs/server.key /var/lib/postgresql/ \
+        && chown postgres /var/lib/postgresql/server.* && chmod 600 /var/lib/postgresql/server.key \
+        && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt \
+             -c ssl_key_file=/var/lib/postgresql/server.key -c hba_file=/certs/pg_hba.conf' >/dev/null
+docker run -d --name "$PLAIN" --network "$NET" --ip "$PLAIN_IP" -e POSTGRES_PASSWORD="$PW" postgres:16-alpine >/dev/null
+docker run -d --name "$SELF" --network "$NET" --ip "$SELF_IP" -e POSTGRES_PASSWORD="$PW" -v "$T/self:/certs:ro" \
+    postgres:16-alpine sh -c 'cp /certs/server.crt /certs/server.key /var/lib/postgresql/ \
+        && chown postgres /var/lib/postgresql/server.* && chmod 600 /var/lib/postgresql/server.key \
+        && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt \
+             -c ssl_key_file=/var/lib/postgresql/server.key -c hba_file=/certs/pg_hba.conf' >/dev/null
+for _ in $(seq 1 40); do
+    docker exec "$PG" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 \
+        && docker exec "$PLAIN" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 \
+        && docker exec "$SELF" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 && break
+    sleep 1
+done
+docker exec "$SELF" psql -U postgres -qc "CREATE ROLE ephem_app LOGIN CREATEDB PASSWORD '$PW'" >/dev/null 2>&1 \
+    || bad "could not prepare the self signed test server"
+docker exec "$PLAIN" psql -U postgres -qc "CREATE ROLE ephem_app LOGIN CREATEDB PASSWORD '$PW'" >/dev/null 2>&1 \
+    || bad "could not prepare the test server without TLS"
+docker exec -i "$PG" psql -U postgres -q -v ON_ERROR_STOP=1 >/dev/null << SQL || bad "could not prepare the test server"
+CREATE ROLE ephem_app LOGIN CREATEDB PASSWORD '$PW';
+CREATE ROLE ephem_admin LOGIN SUPERUSER PASSWORD '$PW';
+CREATE ROLE ephem_plain LOGIN PASSWORD '$PW';
+CREATE DATABASE other_system;
+CREATE DATABASE ephem_main OWNER ephem_app;
+SQL
+
+# TARGET_IP, CA_DIR and CONF, set in front of a call, replace the address the
+# name points at, the authority file and odoo.conf for that one call;
+# CHECK_ARGS adds arguments for the check itself (--sslmode).
+check() {  # check [docker run options...] → output in $OUT, exit code in $RC
+    OUT="$(docker run --rm -i --network "$NET" --add-host "$NAME:${TARGET_IP:-$PG_IP}" \
+        --sysctl net.ipv4.tcp_keepalive_time=60 \
+        -e HOST="$NAME" -e PORT=5432 -e USER=ephem_app -e PGPASSWORD="$PW" \
+        -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/etc/ephem-db-client/ca.crt \
+        -v "${CA_DIR:-$T/client}:/etc/ephem-db-client:ro" -v "${CONF:-$T/odoo.conf}:/etc/odoo/odoo.conf:ro" \
+        "$@" --entrypoint python3 "$IMAGE" -I - --full ${CHECK_ARGS:-} < "$REPO/scripts/external-db-check.py" 2>&1)"
+    RC=$?
+}
+leftovers() { docker exec "$PG" psql -U postgres -qAtc "SELECT count(*) FROM pg_database WHERE datname LIKE 'ephem_check_%'"; }
+expect() {  # expect TITLE WANTED_EXIT TEXT...
+    local title="$1" want="$2" t miss=""; shift 2
+    for t in "$@"; do has "$OUT" "$t" || miss="$miss [$t]"; done
+    if [ "$RC" = "$want" ] && [ -z "$miss" ]; then ok "$title"
+    else bad "$title (exit $RC, wanted $want; missing:${miss:- nothing})"; printf '%s\n' "$OUT" | sed 's/^/       /'; fi
+}
+
+check
+expect "all in order: accepted, live updates heard, a database created and dropped" 0 \
+    "certificate signed by db-client/ca.crt" "role ephem_app: LOGIN and CREATEDB, no administrator right" \
+    "live updates work" "keepalive every 60 seconds" "a database can be created" "fit for ePHEM" \
+    "1 database(s) of ePHEM there, and 1 that belong to other roles"
+[ "$(leftovers)" = 0 ] && ok "the test database is gone afterwards" || bad "$(leftovers) test database(s) left behind"
+
+TARGET_IP="$SELF_IP" CA_DIR="$T/selfca" check
+expect "a self signed certificate, given as its own authority file: accepted" 0 \
+    "certificate signed by db-client/ca.crt" "live updates work" "a database can be created" "fit for ePHEM"
+TARGET_IP="$SELF_IP" check
+expect "a self signed certificate that is not the file ePHEM was given: refused" 10 "is not signed by db-client/ca.crt"
+check -e HOST="$PG_IP"
+expect "connecting by address, to a certificate issued to that address: accepted" 0 \
+    "certificate issued to $PG_IP" "fit for ePHEM"
+
+CA_DIR="$T/wrongca" check
+expect "a certificate signed by another authority: refused" 10 "is not signed by db-client/ca.crt"
+check -e HOST=other.ephem.test --add-host "other.ephem.test:$PG_IP"
+expect "a certificate issued to another name: refused" 10 "the certificate is not issued to other.ephem.test" "$NAME"
+TARGET_IP="$PLAIN_IP" check
+expect "a server without TLS: refused" 10 "does not offer TLS"
+check -e PGPASSWORD=not_the_password_at_all
+expect "a wrong password: refused, and said so" 10 "rejects the password of role ephem_app"
+check -e USER=ephem_admin
+expect "an administrator role: refused" 10 "can do too much on that server: SUPERUSER"
+check -e USER=ephem_plain
+expect "a role that cannot create databases: refused" 10 "cannot create databases"
+CONF="$T/odoo-plain.conf" check
+expect "odoo.conf without db_sslmode = verify-full: refused" 10 "no db_sslmode line"
+check -e PGSSLMODE=require
+expect "a container that would not check the certificate: refused" 10 "would not check the database server's certificate"
+check --sysctl net.ipv4.tcp_keepalive_time=7200
+expect "no keepalives: accepted with a warning about the chat connection" 0 "first keepalive after 7200 seconds"
+
+# The certificate left out on purpose (DB_SSLMODE=require), and no encryption
+# at all (disable): accepted, each with its warning, and never by accident.
+REQ=(-e PGSSLMODE=require -e PGSSLROOTCERT=); OFF=(-e PGSSLMODE=disable -e PGSSLROOTCERT=)
+CONF="$T/odoo-require.conf" CHECK_ARGS="--sslmode require" check "${REQ[@]}"
+expect "certificate not checked (require): accepted, and told what that leaves open" 0 \
+    "certificate is NOT checked" "over the encrypted connection (certificate not checked)" \
+    "live updates work" "a database can be created" "fit for ePHEM" "to look at above"
+CONF="$T/odoo-require.conf" CHECK_ARGS="--sslmode require" TARGET_IP="$SELF_IP" check "${REQ[@]}"
+expect "require takes any certificate, also one nobody handed over: accepted" 0 "certificate is NOT checked" "fit for ePHEM"
+CONF="$T/odoo-require.conf" CHECK_ARGS="--sslmode require" TARGET_IP="$PLAIN_IP" check "${REQ[@]}"
+expect "require against a server without TLS: refused, no silent fall back to clear text" 10 \
+    "does not offer TLS" "Not encrypted"
+CHECK_ARGS="--sslmode require" check "${REQ[@]}"
+expect "require in .env, odoo.conf still on another protection: refused" 10 \
+    "odoo.conf has db_sslmode = verify-full, .env says DB_SSLMODE=require"
+CONF="$T/odoo-require.conf" CHECK_ARGS="--sslmode require" check
+expect "require in .env, the container still on another protection: refused" 10 \
+    "connects with PGSSLMODE 'verify-full', .env says DB_SSLMODE=require"
+CONF="$T/odoo-disable.conf" CHECK_ARGS="--sslmode disable" TARGET_IP="$PLAIN_IP" check "${OFF[@]}"
+expect "not encrypted (disable) on a private network: accepted, with the warning" 0 \
+    "NOT encrypted" "logged in as ephem_app (not encrypted)" "live updates work" "a database can be created" \
+    "fit for ePHEM" "to look at above"
+CONF="$T/odoo-disable.conf" CHECK_ARGS="--sslmode disable" check "${OFF[@]}"
+expect "disable against a server that lets ePHEM in over TLS only: refused, and pointed to an encrypted connection" 10 \
+    "That server offers encryption" "does not let this server in" "choose an encrypted connection"
+CONF="$T/odoo-disable.conf" CHECK_ARGS="--sslmode disable" TARGET_IP=8.8.8.8 check "${OFF[@]}"
+expect "disable towards a public address: refused before anything is sent" 10 \
+    "is a public address, and the connection is set to not encrypted"
+
+# The two that break the chat.
+hba ephem_main
+check
+expect "pg_hba.conf lets the role into one database only (no postgres): refused" 10 \
+    "does not let this server in" 'database "postgres"' "hostssl  all  ephem_app"
+hba all
+
+bouncer() {  # bouncer POOL_MODE
+    docker rm -f "$BOUNCER" >/dev/null 2>&1
+    sed "s/POOLMODE/$1/" "$T/bouncer/pgbouncer.ini" > "$T/bouncer/run.ini"; chmod a+r "$T/bouncer/run.ini"
+    docker run -d --name "$BOUNCER" --network "$NET" --ip "$BOUNCER_IP" -v "$T/bouncer:/etc/pgb:ro" \
+        --entrypoint pgbouncer edoburu/pgbouncer:latest /etc/pgb/run.ini >/dev/null
+    sleep 2
+}
+bouncer transaction
+TARGET_IP="$BOUNCER_IP" check
+expect "PgBouncer in transaction mode in between: refused, live updates would not work" 10 \
+    "live updates would not work" "pool_mode = transaction"
+bouncer session
+TARGET_IP="$BOUNCER_IP" check
+expect "PgBouncer in session mode: accepted; its certificate of 9 days is flagged" 0 \
+    "live updates work" "certificate expires in" "a database can be created" "fit for ePHEM"
+[ "$(leftovers)" = 0 ] && ok "no test database left behind the pooler either" || bad "$(leftovers) test database(s) left behind the pooler"
+
+# ── 3. The small pieces ───────────────────────
+echo; echo "Lists and logs"
+mine="$(docker run --rm --network "$NET" --add-host "$NAME:$PG_IP" -e PGHOST="$NAME" -e PGPASSWORD="$PW" \
+    -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/ca/ca.crt -e LC_ALL=C.UTF-8 -v "$T/client:/ca:ro" \
+    --entrypoint psql "$IMAGE" -U ephem_app -d postgres -t -A -c \
+    "SELECT datname FROM pg_database WHERE $(EPHEM_ROOT="$P"; set_env_key EPHEM_MODE server; db_list_where) ORDER BY 1" 2>&1 </dev/null | tr -d '\r')"
+[ "$mine" = ephem_main ] && ok "the list of databases holds ePHEM's own and not the one of another role" \
+                         || bad "the list of databases printed: $(tr '\n' '|' <<< "$mine")"
+all="$( ( EPHEM_ROOT="$P"; set_env_key SERVER_DATABASE local; db_list_where ) )"
+has "$all" "datdba" && bad "with its own container the list is filtered by owner" || ok "with its own container every database is listed, as before"
+printf 'SET\nERROR:  unrecognized configuration parameter "transaction_timeout"\nERROR:  relation "x" does not exist\n' > "$T/restore.log"
+[ "$(restore_error_count "$T/restore.log")" = 1 ] && ok "a restore log is counted without the transaction_timeout line of a newer pg_dump" \
+    || bad "restore_error_count gave $(restore_error_count "$T/restore.log")"
+printf 'SET\nERROR:  unrecognized configuration parameter "transaction_timeout"\n' > "$T/restore.log"
+[ "$(restore_error_count "$T/restore.log")" = 0 ] && ok "that line alone is no error" || bad "the transaction_timeout line alone counts as an error"
+printf 'ERROR:  role "odoo" does not exist\nERROR:  role "odoo" does not exist\nERROR:  role "old" does not exist\n' > "$T/restore.log"
+[ "$(restore_error_count "$T/restore.log")" = 0 ] && [ "$(restore_foreign_roles "$T/restore.log")" = "odoo, old" ] \
+    && ok "a dump made under another role name: no error counted, the old names reported" \
+    || bad "another role name: $(restore_error_count "$T/restore.log") error(s), roles '$(restore_foreign_roles "$T/restore.log")'"
+
+echo; echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

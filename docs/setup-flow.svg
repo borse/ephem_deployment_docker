@@ -84,10 +84,10 @@
 
   <!-- ── Step boxes ───────────────────── -->
   <rect class="box-step1" x="18"  y="282" width="192" height="74" rx="6"/>
-  <text class="label-step" x="114" y="300" text-anchor="middle">Generate deploy key</text>
-  <text class="label-step" x="114" y="317" text-anchor="middle">Email key → ePHEM team</text>
-  <text class="label-step" x="114" y="334" text-anchor="middle">Set domain + passwords</text>
-  <text class="label-step" x="114" y="351" text-anchor="middle">Configure nginx</text>
+  <text class="label-step" x="114" y="300" text-anchor="middle">Way in: port, nginx, proxy</text>
+  <text class="label-step" x="114" y="317" text-anchor="middle">Database: here or elsewhere</text>
+  <text class="label-step" x="114" y="334" text-anchor="middle">Deploy key, passwords</text>
+  <text class="label-step" x="114" y="351" text-anchor="middle">Checks, then starts Odoo</text>
 
   <rect class="box-step2" x="244" y="282" width="192" height="74" rx="6"/>
   <text class="label-step" x="340" y="300" text-anchor="middle">Generate deploy key</text>
@@ -108,7 +108,7 @@
   <!-- ── Outcome boxes ────────────────── -->
   <rect class="box-out1" x="18"  y="396" width="192" height="52" rx="8"/>
   <text class="label-out label-out1" x="114" y="416" text-anchor="middle">Production up</text>
-  <text class="label-outsub label-outsub1" x="114" y="434" text-anchor="middle">Nginx + SSL ready</text>
+  <text class="label-outsub label-outsub1" x="114" y="434" text-anchor="middle">HTTPS on nginx, or as chosen</text>
 
   <rect class="box-out2" x="244" y="396" width="192" height="52" rx="8"/>
   <text class="label-out label-out2" x="340" y="416" text-anchor="middle">Demo on localhost</text>

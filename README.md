@@ -30,6 +30,7 @@ The script asks what you're setting up and walks you through the rest. The rest 
   - [Step 2 — Clone the repo](#step-2--clone-the-repo)
   - [Step 3 — Run setup](#step-3--run-setup)
 - [Mode 1 — Server Deploy](#mode-1--server-deploy)
+  - [Where the database is](#where-the-database-is)
   - [Configure Your Settings](#configure-your-settings)
   - [Set Up SSL](#set-up-ssl)
   - [Open ePHEM](#open-ephem)
@@ -253,6 +254,148 @@ install it. It carries the same protections as the nginx this stack runs
 closed, Secure session cookie), plus gzip, HTTP/2 and a cache for the static
 files, and works on nginx 1.18 and newer. Changing the upload limit or the RPC
 endpoints in `bash manage.sh` rewrites it: copy it again then.
+
+### Where the database is
+
+Setup then asks one more thing, whichever way in you chose:
+
+```
+Where is the database?
+  1) On this server, in ePHEM's own container
+  2) On another server: a PostgreSQL that ePHEM connects to over the network
+```
+
+**1** is the default and what every server installed before this question
+runs. **2** is for a ministry that keeps its databases on a separate
+PostgreSQL server, its own or a managed one. The answer is saved as
+`SERVER_DATABASE` in `.env` (`local` or `external`) and works with each of
+the three ways in. Demo and Developer modes are not asked: they always have
+their own container.
+
+With the database on another server, setup asks:
+
+| Key in `.env` | What |
+|---|---|
+| `DB_HOST` | the name written in that server's certificate (or its address, when the certificate is issued to the address) |
+| `DB_HOST_IP` | the address of that name, when no DNS knows it (a name made up for the certificate); empty otherwise |
+| `DB_PORT` | 5432 unless that server uses another |
+| `DB_ROLE` | the role ePHEM logs in with there |
+| `DB_PASSWORD` | its password there (typed hidden; press Enter and setup makes a strong one for the administrator to set) |
+| `DB_SSLMODE` | how the connection is protected, see below |
+
+**How the connection is protected.** Setup asks, and the first answer is
+the default:
+
+| Choice | `DB_SSLMODE` | What it gives | What it needs |
+|---|---|---|---|
+| **1) Encrypted, certificate checked** (recommended) | `verify-full` | nobody can read along, and no machine can pose as the database server | the server's certificate file |
+| **2) Encrypted, certificate not checked** | `require` | nobody can read along; a machine on the network that poses as the database server would not be noticed | TLS switched on there, no file |
+| **3) Not encrypted** | `disable` | nothing: everything crosses the network readable | nothing |
+
+Take **1** whenever you can. The file it needs is the **certificate
+authority file** that signed the server's certificate, a public `.crt` or
+`.pem` file its administrator gives you; setup copies it to
+`db-client/ca.crt`. It does not have to be bought and needs no domain name.
+A self signed certificate made on the database server in one command is
+enough, and then that certificate itself is the file to give to setup:
+
+```bash
+# on the database server; server.key stays there, server.crt is public
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -subj "/CN=db.ephem.local" -addext "subjectAltName=DNS:db.ephem.local" \
+  -keyout server.key -out server.crt
+```
+
+The name can be made up, as here (setup asks for the server's address next
+to it), or the certificate can be issued to the address
+(`subjectAltName=IP:10.0.0.5`). Mind its last day: once a checked
+certificate has expired Odoo cannot connect, and the check warns from 30
+days before.
+
+**2** is for a server that has TLS on but whose certificate file you cannot
+get. **3** is for two servers alone on a network (a direct cable, a private
+VLAN nobody else is on), and is refused outright when the database
+server's address is a public one. With either, setup, the check and the
+Security check of `bash manage.sh` say each time what is left open, and the
+status screen shows it. To move up later, run `bash setup.sh` again: the
+answer changes only once the database server has passed the check with it.
+
+Whatever the choice, never a silent fall back: ePHEM does not use
+PostgreSQL's `prefer`, which drops to no encryption without a word. With
+**2**, a server that stops offering TLS is refused, not talked to in clear.
+
+What is fixed, with no setting to weaken it:
+
+- **The role is not an administrator.** `LOGIN` and `CREATEDB`, nothing
+  else. A superuser, a role that can create roles, or the administrator
+  account of a managed service is refused: whoever takes over an addon
+  would hold that server.
+- **Odoo starts only after the other server has passed a check**
+  (`scripts/external-db.sh`), run from inside a throwaway Odoo container, so
+  it sees what Odoo will see. Refused means nothing changed: a server that
+  ran on its own container keeps running on it, and one that already ran on
+  another server keeps the settings it works with. The same holds when the
+  setup run is stopped halfway.
+- **ePHEM touches only its own databases there.** The lists, the nightly
+  backup, restore and delete work on the databases its role owns and never
+  on another system's.
+
+**Chat and live updates.** Odoo keeps one connection open all day on the
+database named `postgres` and listens there; every chat message and
+notification is announced through it. Three things on a separate database
+server silently break that, and the check tests each of them for real (it
+sends a notification on one connection and waits for it on another):
+
+- a `pg_hba.conf` line that lets the role into its own database only: it
+  must say `all` databases
+- a connection pooler in transaction mode in between (PgBouncer with
+  `pool_mode = transaction`): give ePHEM the PostgreSQL port itself, or a
+  session mode pool
+- a firewall that drops idle connections: ePHEM sends a keepalive packet
+  every minute on its database connections so that this one is never idle
+
+```bash
+bash scripts/external-db.sh request   # one page for the administrator of that server:
+                                      # what ePHEM needs, with this server's address in it
+bash scripts/external-db.sh check     # is the connection safe, is that server fit, does the
+                                      # chat path work? changes nothing; also part of the
+                                      # Security check in bash manage.sh
+```
+
+Day to day nothing else changes. `bash manage.sh` creates, snapshots,
+restores and deletes databases as before, the nightly `scripts/backup.sh`
+dumps them over the same connection, and module updates run as
+before. Uploaded files (the filestore) stay on this server, so its backups
+still matter exactly as much. Backups of the whole PostgreSQL server
+(point in time recovery) belong to whoever runs it. The status screen shows
+the database server and whether it answers.
+
+**Moving a server that already has databases.** Choosing the other place
+moves nothing: the databases stay where they are, untouched and switched
+off, and ePHEM would start on the other side with none. Setup says so, lists
+them with their newest snapshot, and goes on only when you type the word it
+asks for.
+
+1. Take a snapshot of each database: `bash manage.sh`, Databases (**d**),
+   open the database, then **s**.
+2. Run `bash setup.sh`, choose **1**, then the other place for the database.
+3. Restore each snapshot: Databases (**d**), then **r**. It is loaded into
+   the new place; the files stay on this server.
+
+Going back is the same three steps with the first answer again. Nothing is
+deleted either way: the container's volume (`postgres-data`) and the
+databases on the other server stay until you remove them yourself.
+
+**Preparing the other server** is its administrator's work
+(`bash scripts/external-db.sh request` prints what to ask for). On a
+PostgreSQL you run yourself it comes down to: `listen_addresses` on the
+private address only, `ssl = on` with a certificate that names the server,
+one line in `pg_hba.conf`
+(`hostssl  all  ROLE  EPHEM_SERVER_ADDRESS/32  scram-sha-256`; `host` in
+place of `hostssl` only for the choice "Not encrypted"), the
+firewall open on port 5432 to the ePHEM server only, and the
+`postgresql-contrib` package for the `pg_trgm` and `unaccent` extensions.
+Keep both servers in the same site: a page makes hundreds of queries.
 
 **Document converter.** Setup then asks whether to install the office
 converter (`borrs/ephem-office`, LibreOffice in its own container with no
@@ -1367,6 +1510,8 @@ ephem-deploy/
 │   └── 01-app-role.sh              ← Creates the unprivileged DB role on first start
 ├── db-config/
 │   └── pg_hba.conf                 ← Database login rules: the superuser never logs in over the network
+├── db-client/
+│   └── ca.crt                      ← Database on another server only: the certificate authority that server is checked against (put there by setup.sh, not committed)
 ├── office-gate/
 │   └── nginx.conf                  ← The relay between Odoo and the office converter (POST /convert and /health only)
 │
@@ -1389,6 +1534,9 @@ ephem-deploy/
 │   ├── backup.sh                   ← Backup databases and filestore (age-encrypted)
 │   ├── vm-snapshot.sh              ← Snapshot a tenant off a classic (non-Docker) Odoo VM
 │   ├── harden-db-role.sh           ← Check/demote the app DB role (run by setup.sh)
+│   ├── external-db.sh              ← Database on another server: check it (and the chat path), print the request page for its administrator
+│   ├── external-db-check.py        ← The check itself, run inside a throwaway Odoo container
+│   ├── test-external-db.sh         ← Developer machine: tests of the above against a throwaway PostgreSQL with TLS
 │   ├── migrate-db-cluster.sh       ← One-time cluster rebuild for pre-Aug-2026 installs
 │   ├── clone-addons.sh             ← Clone addons after deploy key access is granted
 │   └── request-addons-access.sh    ← Generate a deploy key manually
@@ -1426,6 +1574,14 @@ ephem-deploy/
   to the one-time `scripts/migrate-db-cluster.sh` migration). The cluster
   superuser has a password of its own and cannot log in over the network at
   all (`db-config/pg_hba.conf`)
+- With the database on another server (`SERVER_DATABASE=external`): by
+  default every connection is TLS with that server's certificate checked
+  against `db-client/ca.crt` (a weaker protection has to be chosen on
+  purpose in setup, and is named at every check), the role is refused if it
+  is an administrator there,
+  Odoo starts only after `scripts/external-db.sh` has checked that server,
+  and ePHEM lists, backs up and deletes only the databases its own role
+  owns. See [Where the database is](#where-the-database-is).
 - Secrets: `.env` is readable by its owner only, `setup.sh` generates long
   random passwords on request, and `odoo.conf` holds the Odoo master
   password as a hash. `backups/` is closed to other users.

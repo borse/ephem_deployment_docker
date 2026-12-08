@@ -185,11 +185,20 @@ echo ""
 echo "========================================="
 echo -e "${GREEN}✓ Removed: ${REMOVE[*]}${NC}"
 echo ""
-DBS=$(docker compose -f "$SCRIPT_DIR/docker-compose.yml" exec -T db \
-        psql -U "$(grep '^POSTGRES_USER=' "$SCRIPT_DIR/.env" 2>/dev/null | cut -d= -f2- | xargs || echo odoo)" \
-        -d postgres -t -A -c \
-        "SELECT datname FROM pg_database WHERE datistemplate = false AND datname <> 'postgres';" \
-        </dev/null 2>/dev/null | tr -d '\r')
+# The database in its own container, or on another server (SERVER_DATABASE=
+# external: asked through the Odoo container, ePHEM's own databases only).
+DB_ROLE_NAME="$(_env_val POSTGRES_USER)"; DB_ROLE_NAME="${DB_ROLE_NAME:-odoo}"
+if [ "$(_env_val SERVER_DATABASE)" = external ]; then
+    DB_ROLE_NAME="$(_env_val DB_ROLE)"; DB_ROLE_NAME="${DB_ROLE_NAME:-odoo}"
+    DBS=$(dc exec -T -e LC_ALL=C.UTF-8 odoo psql -U "$DB_ROLE_NAME" -d postgres -t -A -c \
+            "SELECT datname FROM pg_database WHERE datistemplate = false AND datname <> 'postgres'
+                AND datdba = (SELECT oid FROM pg_roles WHERE rolname = current_user);" \
+            </dev/null 2>/dev/null | tr -d '\r') || DBS=""
+else
+    DBS=$(dc exec -T db psql -U "$DB_ROLE_NAME" -d postgres -t -A -c \
+            "SELECT datname FROM pg_database WHERE datistemplate = false AND datname <> 'postgres';" \
+            </dev/null 2>/dev/null | tr -d '\r') || DBS=""
+fi
 LEFTOVER=()
 for d in "${REMOVE[@]}"; do
     printf '%s\n' "$DBS" | grep -qx "${d%%.*}" && LEFTOVER+=("${d%%.*}")

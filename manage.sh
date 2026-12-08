@@ -1274,7 +1274,7 @@ v2_installed_modules() {  # v2_installed_modules DATABASE
     local names
     names=$(addons_update_modules "$ADDONS_DIR" | sort -u | sed "s/.*/'&'/" | paste -sd, -)
     [ -n "$names" ] || return 0
-    compose exec -T db psql -U "$DB_USER" -d "$1" -t -A -c \
+    db_exec psql -U "$DB_USER" -d "$1" -t -A -c \
         "SELECT string_agg(name, ',' ORDER BY name) FROM ir_module_module
           WHERE state = 'installed' AND name IN ($names);" \
         </dev/null 2>/dev/null | tr -d '\r'
@@ -1673,8 +1673,8 @@ v2_backup_all() { bash scripts/backup.sh || true; echo ""; ls -lht backups/ 2>/d
 
 v2_databases() {
     local i j reload=1
-    if [ "$(svc_state db)" != running ]; then
-        v2_bad "The database container is not running: start it first ($(services_hint))."
+    if [ "$(db_state)" != running ]; then
+        v2_bad "$(db_down_text "$(services_hint)")"
         return 0
     fi
     while true; do
@@ -2065,7 +2065,11 @@ v2_status_body() {
     v2_t_begin
     V2_T_SHRINK=1
     [ "$EPHEM_MODE" = dev-multi ] || v2_t_add "Odoo" "$(v2_state_cell "$(v2_state "$ODOO_CTN")")"
-    v2_t_add "Postgres" "$(v2_state_cell "$(v2_state ephem-db)")"
+    if db_external; then
+        v2_t_add "Postgres" "$(v2_state_cell "$(db_state)")  $(db_where_text)"
+    else
+        v2_t_add "Postgres" "$(v2_state_cell "$(v2_state ephem-db)")"
+    fi
     v2_t_add "Databases" "$dbs, listed under Databases (d)"
     if local_mode; then
         v2_t_add "App image" "$(stack_image)  $(image_summary)"

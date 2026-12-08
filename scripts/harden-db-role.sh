@@ -32,6 +32,14 @@ APP_ROLE="${APP_ROLE:-odoo}"
 ADMIN_PASS="$(env_get POSTGRES_ADMIN_PASSWORD)"
 ADMIN_PASS="${ADMIN_PASS:-$(env_get POSTGRES_PASSWORD)}"
 
+# The database on another server: nothing here administers it. Its role is
+# checked, not changed (scripts/external-db.sh check).
+if [ "$(env_get SERVER_DATABASE)" = external ] && [ "$(env_get EPHEM_MODE)" = server ]; then
+    echo "The database is on another server (SERVER_DATABASE=external): nothing to harden from here."
+    echo "Its role is checked by: bash scripts/external-db.sh check"
+    exit 0
+fi
+
 if [ "$APP_ROLE" = "postgres" ]; then
     echo "POSTGRES_USER is 'postgres' — refusing to touch the superuser."
     echo "Set POSTGRES_USER=odoo in .env so the app uses a separate role."

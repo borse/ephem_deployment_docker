@@ -825,6 +825,51 @@ CERT_EMAIL=""
 PROXY_BIND_HOST=""
 PROXY_FROM=""
 PROXY_DOMAIN=""
+SERVER_DATABASE=local        # server: local (ePHEM's own container) or external (another server)
+DB_WAS_EXTERNAL=false        # what .env said before this run
+DB_HOST_CHOICE=""            # external: the name in the database server's certificate
+DB_HOST_IP_CHOICE=""         # its address, when no DNS knows the name
+DB_PORT_CHOICE=5432
+DB_ROLE_CHOICE=""            # the role ePHEM logs in with there (DB_ROLE in .env)
+DB_PASSWORD_CHOICE=""        # its password there, typed here; empty keeps DB_PASSWORD of .env
+DB_SSLMODE_CHOICE=verify-full  # how the connection is protected (DB_SSLMODE in .env)
+DB_SSLMODE_WAS=verify-full   # what it was before this run (already on another server)
+DB_PENDING=false             # true from the moment the answers are saved until that server passed its check
+DB_OVERRIDE_WRITTEN=false    # the override file was rewritten by this run
+DB_OLD_HOST=""; DB_OLD_HOST_IP=""; DB_OLD_PORT=""; DB_OLD_ROLE=""; DB_OLD_PASSWORD=""; DB_OLD_SSLMODE=""
+# A run that moves the database to another server, or changes how that server
+# is reached (address, role, password, protection, authority file), is not
+# final until the server has passed its check, far below. Until then
+# DB_PENDING is true, and whatever stops the run (a refused check, an error
+# on the way, Ctrl-C) puts back what this server ran on: a restart of Odoo or
+# tonight's backup never meets half a change.
+#   coming from its own container: SERVER_DATABASE is local again; the answers
+#     stay in .env for the next run, where they change nothing
+#   already on another server: the settings it works with are put back
+# odoo.conf needs nothing: its db_sslmode line changes only after the check.
+db_switch_undo() {
+    [ "$DB_PENDING" = true ] || return 0
+    DB_PENDING=false
+    rm -f "$DB_CA_FILE.new" 2>/dev/null || true
+    if [ "$DB_WAS_EXTERNAL" = true ]; then
+        set_env_key DB_HOST "$DB_OLD_HOST" || true
+        set_env_key DB_HOST_IP "$DB_OLD_HOST_IP" || true
+        set_env_key DB_PORT "$DB_OLD_PORT" || true
+        set_env_key DB_ROLE "$DB_OLD_ROLE" || true
+        set_env_key DB_PASSWORD "$DB_OLD_PASSWORD" || true
+        set_env_key DB_SSLMODE "$DB_OLD_SSLMODE" || true
+        if [ "$DB_OVERRIDE_WRITTEN" = true ]; then
+            server_override_write "$SERVER_ACCESS" external >/dev/null 2>&1 || true
+        fi
+        echo -e "${CYAN}→${NC} The database settings this server ran on were put back: what this run changed was not kept."
+    else
+        set_env_key SERVER_DATABASE local || true
+        if [ "$DB_OVERRIDE_WRITTEN" = true ]; then
+            server_override_write "$SERVER_ACCESS" local >/dev/null 2>&1 || true
+        fi
+    fi
+}
+trap db_switch_undo EXIT
 OFFICE_CONVERTER_CHOICE=""   # server mode: 1 or 0, saved in .env below
 HOST_UPDATES_CHOICE=""       # server mode: 1 or 0, empty where it cannot apply
 HOST_REBOOT_TIME_CHOICE=""   # HH:MM on the server's clock, with choice 1
@@ -1078,6 +1123,170 @@ if [ "$MODE" = "server" ]; then
             echo -e "${YELLOW}!${NC} No domain: plain HTTP. Run setup again once the server has one."
         fi
     fi
+    # ── Server: where the database is ─────────
+    # SERVER_DATABASE in .env (saved further down, once .env exists). It does
+    # not depend on the answer above: each way in works with either. On
+    # another server the connection is TLS with the certificate checked
+    # unless a weaker protection is chosen on purpose (asked below), and Odoo
+    # is not started until scripts/external-db.sh has checked that server,
+    # further down.
+    echo ""
+    echo "Where is the database?"
+    echo ""
+    echo -e "  ${BOLD}1)${NC} On this server, in ePHEM's own container"
+    echo -e "  ${BOLD}2)${NC} On another server: a PostgreSQL that ePHEM connects to over the network"
+    echo ""
+    if [ "$(server_database)" = external ]; then DB_WAS_EXTERNAL=true; DB_SSLMODE_WAS=$(db_sslmode); DEFAULT_DATABASE=2; else DEFAULT_DATABASE=1; fi
+    read -p "Choose [1-2] (Enter keeps $DEFAULT_DATABASE): " DATABASE_CHOICE
+    case "${DATABASE_CHOICE:-$DEFAULT_DATABASE}" in
+        1) SERVER_DATABASE=local ;;
+        2) SERVER_DATABASE=external ;;
+        *)
+            echo -e "${RED}✗${NC} Invalid choice. Run the script again and choose 1 or 2."
+            exit 1
+            ;;
+    esac
+    if [ "$SERVER_DATABASE" = external ]; then
+        echo ""
+        echo "  The other server already runs PostgreSQL and lets this server in."
+        echo "  What to ask of its administrator, as one page: bash scripts/external-db.sh request"
+        echo "  Setup checks every point of it before Odoo starts."
+        echo ""
+        # The name is what the certificate is checked against, so it is the
+        # name written IN the certificate, not any name that reaches the server.
+        DB_HOST_CHOICE=$(env_get DB_HOST)
+        while :; do
+            read -p "Name of the database server, as written in its certificate (or its address)${DB_HOST_CHOICE:+ [Enter keeps $DB_HOST_CHOICE]}: " ANSWER
+            ANSWER="${ANSWER:-$DB_HOST_CHOICE}"
+            if ! valid_db_host "$ANSWER"; then
+                echo -e "${RED}✗${NC} A host name like db.health.gov.xx, or an IPv4 address."
+                continue
+            fi
+            DB_HOST_CHOICE="$ANSWER"
+            break
+        done
+        # A name no DNS knows (made up for the certificate, or kept in
+        # /etc/hosts of this server): a container reads neither, so the
+        # address goes into the override file with the name.
+        if ! nginx_lib valid_ipv4 "$DB_HOST_CHOICE"; then
+            DB_HOST_IP_CHOICE=$(env_get DB_HOST_IP)
+            if [ -n "$DB_HOST_IP_CHOICE" ]; then HINT="Enter keeps $DB_HOST_IP_CHOICE, 'dns' when DNS knows the name"; else HINT="Enter when DNS knows the name"; fi
+            while :; do
+                read -p "Address of $DB_HOST_CHOICE [$HINT]: " ANSWER
+                ANSWER="${ANSWER:-$DB_HOST_IP_CHOICE}"
+                case "$ANSWER" in ''|dns|DNS) DB_HOST_IP_CHOICE=""; break ;; esac
+                if ! nginx_lib valid_ipv4 "$ANSWER"; then
+                    echo -e "${RED}✗${NC} One IPv4 address, like 10.0.0.12."
+                    continue
+                fi
+                DB_HOST_IP_CHOICE="$ANSWER"
+                break
+            done
+        fi
+        DB_PORT_CHOICE=$(db_port)
+        while :; do
+            read -p "Port of PostgreSQL there [Enter keeps $DB_PORT_CHOICE]: " ANSWER
+            ANSWER="${ANSWER:-$DB_PORT_CHOICE}"
+            if ! [[ "$ANSWER" =~ ^[0-9]{1,5}$ ]] || [ "$ANSWER" -lt 1 ] || [ "$ANSWER" -gt 65535 ]; then
+                echo -e "${RED}✗${NC} A port is a number from 1 to 65535."
+                continue
+            fi
+            DB_PORT_CHOICE="$ANSWER"
+            break
+        done
+        # The role and its password on that server are settings of their own
+        # (DB_ROLE, DB_PASSWORD): POSTGRES_USER and POSTGRES_PASSWORD keep
+        # describing this server's own container, untouched by this choice.
+        DB_ROLE_CHOICE=$(db_role_external)
+        while :; do
+            read -p "Role ePHEM logs in with there [Enter keeps $DB_ROLE_CHOICE]: " ANSWER
+            ANSWER="${ANSWER:-$DB_ROLE_CHOICE}"
+            if ! [[ "$ANSWER" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; then
+                echo -e "${RED}✗${NC} A role name: small letters, digits and _ (like odoo or ephem_app)."
+                continue
+            fi
+            if [ "$ANSWER" = postgres ]; then
+                echo -e "${RED}✗${NC} Not the administrator of that server: a role of its own for ePHEM."
+                continue
+            fi
+            DB_ROLE_CHOICE="$ANSWER"
+            break
+        done
+        # Letters, digits and a few signs: what .env, the compose file and
+        # odoo.conf all carry unchanged.
+        while :; do
+            if [ -n "$(env_get DB_PASSWORD)" ]; then HINT="Enter keeps the one in .env"; else HINT="Enter = setup makes a strong one, to be set on that server"; fi
+            read -r -s -p "Its password there (hidden) [$HINT]: " ANSWER
+            echo ""
+            if [ -n "$ANSWER" ] && ! [[ "$ANSWER" =~ ^[A-Za-z0-9_.~+=@%^,:/-]{12,}$ ]]; then
+                echo -e "${RED}✗${NC} 12 characters or more, from letters, digits and _ . ~ + = @ % ^ , : / -"
+                echo "   (other signs do not survive the files it is written to). Ask for a long random one."
+                continue
+            fi
+            DB_PASSWORD_CHOICE="$ANSWER"
+            break
+        done
+        # How the connection is protected (DB_SSLMODE in .env). The first is
+        # the recommended one and the default. The other two are for a server
+        # whose certificate cannot be had, and each says what it leaves open.
+        echo ""
+        echo "  How is the connection to that server protected?"
+        echo ""
+        echo -e "  ${BOLD}1)${NC} Encrypted, and the server's certificate checked ${GREEN}(recommended)${NC}"
+        echo "     Needs one public file from its administrator. Nobody can read along,"
+        echo "     and no machine can pose as the database server."
+        echo -e "  ${BOLD}2)${NC} Encrypted, certificate not checked"
+        echo "     No file needed. Nobody can read along, but a machine on the network"
+        echo "     that poses as the database server would not be noticed."
+        echo -e "  ${BOLD}3)${NC} Not encrypted"
+        echo "     Everything crosses the network readable. Only for two servers on a"
+        echo "     network nobody else is on."
+        echo ""
+        case "$(db_sslmode)" in require) DEFAULT_PROTECTION=2 ;; disable) DEFAULT_PROTECTION=3 ;; *) DEFAULT_PROTECTION=1 ;; esac
+        while :; do
+            read -r -p "Choose [1-3] (Enter keeps $DEFAULT_PROTECTION): " ANSWER
+            case "${ANSWER:-$DEFAULT_PROTECTION}" in
+                1) DB_SSLMODE_CHOICE=verify-full; break ;;
+                2) DB_SSLMODE_CHOICE=require; break ;;
+                3) DB_SSLMODE_CHOICE=disable; break ;;
+                *) echo -e "${RED}✗${NC} 1, 2 or 3." ;;
+            esac
+        done
+        # The certificate authority file: public, kept in db-client/ and
+        # mounted read only into the Odoo container. A file typed here waits
+        # as ca.crt.new: the check further down reads that one, and it takes
+        # the place of ca.crt only once the check has passed, so a server
+        # that already runs on the other database keeps the file it works with.
+        rm -f "$DB_CA_FILE.new"
+        if [ "$DB_SSLMODE_CHOICE" = verify-full ]; then
+            echo ""
+            echo "  The certificate authority file of the database server: the public file that"
+            echo "  signed its certificate (.crt or .pem), from its administrator. For a self"
+            echo "  signed certificate, that certificate itself."
+            while :; do
+                if [ -s "$DB_CA_FILE" ]; then HINT=" [Enter keeps $DB_CA_FILE]"; else HINT=""; fi
+                read -r -p "Path of that file on this server$HINT: " ANSWER
+                if [ -z "$ANSWER" ] && [ -s "$DB_CA_FILE" ]; then break; fi
+                ANSWER="${ANSWER/#\~/$HOME}"
+                if [ ! -f "$ANSWER" ] || ! grep -q 'BEGIN CERTIFICATE' "$ANSWER" 2>/dev/null; then
+                    echo -e "${RED}✗${NC} No certificate in '$ANSWER' (a text file that starts with -----BEGIN CERTIFICATE-----)."
+                    continue
+                fi
+                if grep -q 'PRIVATE KEY' "$ANSWER"; then
+                    echo -e "${RED}✗${NC} That file holds a private key, which never leaves the database server."
+                    echo "   The certificate authority file is public and has no key in it."
+                    continue
+                fi
+                mkdir -p "$DB_CLIENT_DIR"
+                if ! [ "$ANSWER" -ef "$DB_CA_FILE" ]; then cat "$ANSWER" > "$DB_CA_FILE.new"; fi
+                break
+            done
+            # The container user reads it; nothing in it is secret.
+            chmod 755 "$DB_CLIENT_DIR" 2>/dev/null || true
+            chmod 644 "$DB_CA_FILE" "$DB_CA_FILE.new" 2>/dev/null || true
+        fi
+        echo -e "${GREEN}✓${NC} Database on $DB_HOST_CHOICE:$DB_PORT_CHOICE, role $DB_ROLE_CHOICE, $(db_protection_text "$DB_SSLMODE_CHOICE")"
+    fi
     # The office converter (OFFICE_CONVERTER in .env, written once .env
     # exists, below). Enter keeps what the server has now: installed, unless
     # it was turned off before.
@@ -1169,6 +1378,73 @@ echo "────────────────────────�
 # (Offers to install it on Linux/Mac; guides + waits on WSL/Windows.) Runs before
 # the developer block because multi-instance dev uses Docker inside that block.
 ensure_docker_ready
+
+# ── Server: the database changes place ────────
+# Asked before anything is written. Choosing another place moves nothing: the
+# databases stay where they are, untouched, and ePHEM would start on the other
+# side with none. Said, with the way to move them, and gone through only on a
+# typed word. Nothing is deleted either way, and the same question brings the
+# old place back.
+if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ] && [ "$DB_WAS_EXTERNAL" != true ] \
+   && docker volume inspect "$(compose_project)_postgres-data" >/dev/null 2>&1; then
+    LOCAL_ROLE=$(db_role)
+    docker compose -f docker-compose.yml up -d db >/dev/null 2>&1 || true
+    for i in $(seq 1 30); do
+        docker compose -f docker-compose.yml exec -T db pg_isready -U "$LOCAL_ROLE" -q </dev/null 2>/dev/null && break
+        sleep 2
+    done
+    LOCAL_DBS=$(docker compose -f docker-compose.yml exec -T db psql -U "$LOCAL_ROLE" -d postgres -t -A -c \
+        "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres') ORDER BY 1;" \
+        </dev/null 2>/dev/null | tr -d '\r') || LOCAL_DBS="?"
+    if [ -n "$LOCAL_DBS" ]; then
+        echo ""
+        if [ "$LOCAL_DBS" = "?" ]; then
+            echo -e "${YELLOW}!${NC} This server has a database volume of its own (postgres-data), and its"
+            echo "   container did not answer: setup cannot see which databases it holds."
+        else
+            echo -e "${YELLOW}!${NC} This server keeps $(grep -c . <<< "$LOCAL_DBS") database(s) in its own container:"
+            while IFS= read -r LOCAL_DB; do
+                LAST_SNAP=$(ls -1d "backups/${LOCAL_DB}_"[0-9]*_[0-9]* 2>/dev/null | tail -1) || LAST_SNAP=""
+                if [ -n "$LAST_SNAP" ]; then
+                    echo "     $LOCAL_DB   (newest snapshot: ${LAST_SNAP#backups/})"
+                else
+                    echo -e "     $LOCAL_DB   ${RED}(no snapshot)${NC}"
+                fi
+            done <<< "$LOCAL_DBS"
+        fi
+        echo ""
+        echo "   Choosing another server does not move them. They stay here, switched off"
+        echo "   and untouched, and ePHEM starts on $DB_HOST_CHOICE with no database."
+        echo "   To move them:"
+        echo "     1. stop here, and take a snapshot of each: bash manage.sh, Databases (d),"
+        echo "        open the database, then s"
+        echo "     2. run setup again and go on past this point"
+        echo "     3. restore each snapshot: bash manage.sh, Databases (d), then r. It is"
+        echo "        loaded into the other server; the files stay on this one."
+        echo "   Going back: run setup again and choose \"On this server\"."
+        echo ""
+        read -p "  Type the word  switch  to go on (anything else stops here, nothing changed): " SWITCH_WORD
+        if [ "$SWITCH_WORD" != switch ]; then
+            echo "  Stopped. Nothing was changed: the database stays on this server."
+            exit 1
+        fi
+    fi
+elif [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = local ] && [ "$DB_WAS_EXTERNAL" = true ]; then
+    echo ""
+    echo -e "${YELLOW}!${NC} The databases of this server are on $(db_host) now. Choosing this server's"
+    echo "   own container does not bring them over: they stay there, untouched, and"
+    echo "   ePHEM starts on the container with whatever that one holds (nothing, on a"
+    echo "   server that never had its own)."
+    echo "   To move them: a snapshot of each first (bash manage.sh, Databases (d), open"
+    echo "   the database, then s), go on past this point, then restore each (Databases, r)."
+    echo "   Going back: run setup again and choose \"On another server\"."
+    echo ""
+    read -p "  Type the word  switch  to go on (anything else stops here, nothing changed): " SWITCH_WORD
+    if [ "$SWITCH_WORD" != switch ]; then
+        echo "  Stopped. Nothing was changed: the database stays on $(db_host)."
+        exit 1
+    fi
+fi
 
 echo "─────────────────────────────────────────"
 DEV_MODE=false
@@ -1760,6 +2036,40 @@ if [ -f .env ]; then
         set_env_key DOMAIN "$CERT_DOMAIN"
         if [ -n "$CERT_EMAIL" ]; then set_env_key SSL_EMAIL "$CERT_EMAIL"; fi
     fi
+    # Where the database is (server). Saved here and not at the end: the
+    # override file, odoo.conf and every database command below read it.
+    if [ "$MODE" = "server" ]; then
+        if [ "$SERVER_DATABASE" = external ]; then
+            # Not final until that server has passed its check: see
+            # db_switch_undo, which the end of this script runs whenever the
+            # run stops before that.
+            if [ "$DB_WAS_EXTERNAL" = true ]; then
+                DB_OLD_HOST=$(env_get DB_HOST); DB_OLD_HOST_IP=$(env_get DB_HOST_IP); DB_OLD_PORT=$(env_get DB_PORT)
+                DB_OLD_ROLE=$(env_get DB_ROLE); DB_OLD_PASSWORD=$(env_get DB_PASSWORD); DB_OLD_SSLMODE=$(env_get DB_SSLMODE)
+            fi
+            DB_PENDING=true
+            set_env_key EPHEM_MODE server
+            set_env_key SERVER_DATABASE external
+            set_env_key DB_HOST "$DB_HOST_CHOICE"
+            set_env_key DB_HOST_IP "$DB_HOST_IP_CHOICE"
+            set_env_key DB_PORT "$DB_PORT_CHOICE"
+            set_env_key DB_ROLE "$DB_ROLE_CHOICE"
+            set_env_key DB_SSLMODE "$DB_SSLMODE_CHOICE"
+            if [ -n "$DB_PASSWORD_CHOICE" ]; then
+                set_env_key DB_PASSWORD "$DB_PASSWORD_CHOICE"
+            elif [ -z "$(env_get DB_PASSWORD)" ]; then
+                # None given and none yet: a strong one, which that server's
+                # administrator sets on the role. Not shown here; it is one
+                # line of .env, readable by the owner of this folder only.
+                set_env_key DB_PASSWORD "$(gen_secret)"
+                echo -e "${GREEN}✓${NC} A password for role $DB_ROLE_CHOICE was made (DB_PASSWORD in .env). On the database server:"
+                echo "     ALTER ROLE \"$DB_ROLE_CHOICE\" PASSWORD '<the DB_PASSWORD value of .env>';"
+            fi
+            DB_USER="$DB_ROLE_CHOICE"
+        elif [ "$DB_WAS_EXTERNAL" = true ]; then
+            set_env_key SERVER_DATABASE local
+        fi
+    fi
 fi
 
 # ── Nginx config ─────────────────────────────
@@ -2036,6 +2346,32 @@ db_password ="
             echo "   environment: it stays on Odoo's command line, readable by every account on this server."
             echo "   Update the app image (bash manage.sh), then run setup again."
         fi
+        # The database on another server: Odoo's own connections are encrypted
+        # and check the server's certificate (the authority file is
+        # PGSSLROOTCERT in the override). The override sets the same for psql
+        # and pg_dump; Odoo reads only this line.
+        # On the run that moves a server to another database, the line is
+        # added only once that database has passed the check, just before Odoo
+        # is recreated: Odoo keeps running on its own container until then, and
+        # with the line it could not log in to it after a restart.
+        DB_TLS_LINES="; The database is in this server's own container: no db_sslmode line."
+        if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ] && [ "$DB_WAS_EXTERNAL" != true ]; then
+            DB_TLS_LINES="; The database is on another server (SERVER_DATABASE=external in .env). The
+; db_sslmode line is the last one of this file: setup adds it once that
+; server has passed its check. Keep it: it is how Odoo's own connections
+; there are protected (DB_SSLMODE in .env). Change it with bash setup.sh,
+; which checks that server first, never here."
+        elif [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ]; then
+            # What the server ran on until now. A change of this run replaces
+            # the line only once the other server has passed the check.
+            DB_TLS_LINES="; The database is on another server (SERVER_DATABASE=external in .env). Keep
+; this line: it is how Odoo's own connections there are protected (DB_SSLMODE
+; in .env). verify-full = encrypted, and the server's certificate checked
+; against db-client/ca.crt; require = encrypted, certificate not checked;
+; disable = not encrypted. Change it with bash setup.sh, which checks that
+; server first, never here.
+db_sslmode = $DB_SSLMODE_WAS"
+        fi
         cat > odoo.conf << ODOOEOF
 [options]
 ; Generated by setup.sh — do not edit manually.
@@ -2045,6 +2381,8 @@ db_password ="
 admin_passwd = $ADMIN_CONF
 
 $DB_PASSWORD_LINES
+
+$DB_TLS_LINES
 
 ; One entry per source folder inside addons/ ($CORE_NAME first). Regenerated by
 ; setup.sh and by manage.sh whenever a source is added, removed or renamed.
@@ -2167,30 +2505,21 @@ services:
       - disabled
 OVERRIDE
     echo -e "${GREEN}✓${NC} docker-compose.override.yml created (nginx disabled, Odoo on :8069)"
-elif [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = direct ]; then
-    cat > docker-compose.override.yml << 'OVERRIDE'
-# Server direct override — generated by setup.sh
-# SERVER_ACCESS=direct: Odoo answers itself on port DIRECT_PORT of the server
-# (.env, 8069 when unset), nginx and certbot are off. Inside the container
-# Odoo always listens on 8069 (health check, restart waits): change the
-# published port here, through .env, never xmlrpc_port in odoo.conf.
-# bash setup.sh → Server deploy → nginx removes this file again.
-services:
-  odoo:
-    ports:
-      # DIRECT_BIND_HOST in .env: 0.0.0.0 = every interface (the default),
-      # a single address (a VPN or LAN interface) or 127.0.0.1 to keep it local.
-      - "${DIRECT_BIND_HOST:-0.0.0.0}:${DIRECT_PORT:-8069}:8069"
+fi
 
-  nginx:
-    profiles:
-      - disabled
-
-  certbot:
-    profiles:
-      - disabled
-OVERRIDE
-    echo -e "${GREEN}✓${NC} docker-compose.override.yml created (nginx off, Odoo on :$DIRECT_PORT)"
+# ── Server: the override file, from the two answers ──
+# The way in (nginx, direct, proxy) and where the database is (local,
+# external): one writer in stack-lib.sh for the six combinations. nginx with
+# the database in its own container needs no file; one left by another
+# choice, or by an earlier demo install, is removed.
+if [ "$MODE" = "server" ]; then
+    server_override_write "$SERVER_ACCESS" "$SERVER_DATABASE" || true
+    DB_OVERRIDE_WRITTEN=true
+    if [ -f docker-compose.override.yml ]; then
+        echo -e "${GREEN}✓${NC} docker-compose.override.yml written (people reach Odoo: $SERVER_ACCESS, database: $SERVER_DATABASE)"
+    fi
+fi
+if [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = direct ]; then
     # The override reads the port from .env, so it must be there before the
     # first `docker compose up` below.
     set_env_key DIRECT_PORT "$DIRECT_PORT"
@@ -2203,30 +2532,6 @@ OVERRIDE
         echo -e "${GREEN}✓${NC} nginx stopped (its config and certificates are kept)"
     fi
 elif [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = proxy ]; then
-    cat > docker-compose.override.yml << 'OVERRIDE'
-# Server behind a proxy, generated by setup.sh
-# SERVER_ACCESS=proxy: an nginx on another machine holds the domain and HTTPS
-# and connects to Odoo on PROXY_BIND_HOST (.env): 8069 for the web, 8072 for
-# the live updates (Odoo runs workers, which serve the websocket on that port
-# only). Published on that one address, never on every interface, and
-# scripts/proxy-firewall.sh lets only PROXY_FROM reach the two ports. nginx
-# and certbot are off. bash setup.sh → Server deploy → another choice removes
-# this file again.
-services:
-  odoo:
-    ports:
-      - "${PROXY_BIND_HOST:?Set PROXY_BIND_HOST in .env (bash setup.sh)}:8069:8069"
-      - "${PROXY_BIND_HOST:?Set PROXY_BIND_HOST in .env (bash setup.sh)}:8072:8072"
-
-  nginx:
-    profiles:
-      - disabled
-
-  certbot:
-    profiles:
-      - disabled
-OVERRIDE
-    echo -e "${GREEN}✓${NC} docker-compose.override.yml created (nginx off, Odoo on $PROXY_BIND_HOST:8069 and :8072)"
     # The override reads the address from .env, so it must be there before
     # the first `docker compose up` below; the firewall reads all three.
     set_env_key PROXY_BIND_HOST "$PROXY_BIND_HOST"
@@ -2253,10 +2558,6 @@ OVERRIDE
         echo "PROXY_FROM is empty: removing the proxy firewall (asks for sudo)…"
         bash scripts/proxy-firewall.sh remove || echo -e "${YELLOW}!${NC} Remove it later: bash scripts/proxy-firewall.sh remove"
     fi
-elif [ "$MODE" = "server" ]; then
-    # nginx in front: no override. One left by the direct choice, or by an
-    # earlier demo install, would keep nginx off.
-    retire_single_override || true
 fi
 # Leaving proxy mode: the firewall rules name the old address and would keep
 # shutting it to everyone but the old proxy. Only where they were installed.
@@ -2265,13 +2566,89 @@ if [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" != proxy ] && [ -f /etc/systemd/
     bash scripts/proxy-firewall.sh remove || echo -e "${YELLOW}!${NC} Remove it later: bash scripts/proxy-firewall.sh remove"
 fi
 
+# The compose call of stack-lib.sh (db_exec, below) reads the override
+# written above.
+compose_files_init
+# The application's role is POSTGRES_USER in .env (odoo unless changed), or
+# DB_ROLE with the database on another server: the steps below act on that
+# role, not on a fixed name.
+APP_ROLE=$(db_role)
+if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ]; then APP_ROLE="$DB_ROLE_CHOICE"; fi
+if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ]; then
+    # ── Database on another server: checked before Odoo may start ──
+    # Nothing below is run on that server: no password is set there, no role
+    # changed, no superuser asked for. scripts/external-db.sh looks at it from
+    # inside a throwaway Odoo container and refuses what is not safe (less
+    # protection than was chosen, an administrator role, a pooler that breaks
+    # the live updates). Refused means Odoo stays as it was: db_switch_undo, at
+    # the top of this script, puts back what this server ran on.
+    if ! OV_SERVICES=$(docker compose config --services 2>&1) || grep -qx db <<< "$OV_SERVICES"; then
+        db_switch_undo
+        echo -e "${RED}✗${NC} Docker Compose $(docker compose version --short 2>/dev/null) cannot read the override file this needs."
+        echo "   Update Docker Compose (version 2.24 or later), then run setup again."
+        tail -3 <<< "$OV_SERVICES" | sed 's/^/     /'
+        exit 1
+    fi
+    # The check runs inside the app image: on a new server it is not here yet.
+    if ! docker image inspect "$(stack_image)" >/dev/null 2>&1; then
+        echo "Downloading the app image (the check of the database server runs in it)…"
+        if ! docker_pull_with_diagnosis odoo; then
+            db_switch_undo
+            echo -e "${RED}✗${NC} Without the app image the database server cannot be checked. Run setup again."
+            exit 1
+        fi
+    fi
+    echo "Checking the database server…"
+    echo ""
+    # --switching on the run that moves the server there, or changes how the
+    # connection is protected: odoo.conf gets its new db_sslmode line below,
+    # once the check has passed. An authority file typed in this run is read
+    # from where it waits (ca.crt.new).
+    DB_CHECK_ARGS=(--full)
+    if [ "$DB_WAS_EXTERNAL" != true ] || [ "$DB_SSLMODE_CHOICE" != "$DB_SSLMODE_WAS" ]; then DB_CHECK_ARGS+=(--switching); fi
+    if ! EPHEM_DB_CA_CANDIDATE=1 bash scripts/external-db.sh check "${DB_CHECK_ARGS[@]}"; then
+        echo ""
+        db_switch_undo
+        if [ "$DB_WAS_EXTERNAL" = true ]; then
+            echo -e "${RED}✗${NC} The check refuses the database server with the answers of this run."
+            echo "   What it needs, as a page for its administrator:  bash scripts/external-db.sh request"
+            echo "   Then run setup again. The check alone, on the settings in use:"
+            echo "   bash scripts/external-db.sh check"
+        else
+            echo -e "${RED}✗${NC} Odoo was not started on the other server: that server is not ready for it."
+            echo "   What it needs, as a page for its administrator:  bash scripts/external-db.sh request"
+            echo "   Then run setup again and choose the other server again (Enter keeps the rest)."
+            if [ -n "$(docker ps -aq --filter name='^ephem-db$')" ]; then
+                echo "   Until then nothing has changed here: ePHEM keeps running on its own database."
+            fi
+        fi
+        exit 1
+    fi
+    echo ""
+    # Passed. From here the change is real: an authority file typed in this
+    # run takes its place, Odoo's own connections are protected as chosen,
+    # and this server's database container goes (its volume, with whatever
+    # databases it holds, stays).
+    DB_PENDING=false
+    if [ -s "$DB_CA_FILE.new" ]; then mv -f "$DB_CA_FILE.new" "$DB_CA_FILE"; fi
+    odoo_conf_set_key odoo.conf db_sslmode "$DB_SSLMODE_CHOICE"
+    case "$DB_SSLMODE_CHOICE" in
+        require)
+            echo -e "${YELLOW}!${NC} The connection is encrypted, the database server's certificate is not checked."
+            echo "   To close that later: its certificate file, then bash setup.sh and the first protection." ;;
+        disable)
+            echo -e "${YELLOW}!${NC} The connection to the database server is NOT encrypted. Keep both servers on a"
+            echo "   network nobody else is on. To encrypt later: bash setup.sh." ;;
+    esac
+    if [ -n "$(docker ps -aq --filter name='^ephem-db$')" ]; then
+        docker compose -f docker-compose.yml rm -sf db >/dev/null 2>&1 || true
+        echo -e "${GREEN}✓${NC} This server's own database container is off (its volume postgres-data is kept)"
+    fi
+else
 echo "Starting database…"
 docker compose up -d db
 echo ""
 
-# The application's role is POSTGRES_USER in .env (odoo unless changed): the
-# steps below act on that role, not on a fixed name.
-APP_ROLE=$(db_role)
 echo "Waiting for database..."
 for i in $(seq 1 30); do
     if docker compose exec -T db pg_isready -U "$APP_ROLE" -q </dev/null 2>/dev/null; then
@@ -2331,6 +2708,7 @@ if ! bash scripts/harden-db-role.sh; then
     echo -e "${YELLOW}!${NC} Could not harden the database role automatically."
     echo "   Run it manually later:  bash scripts/harden-db-role.sh"
 fi
+fi
 
 # nginx resolves Odoo's address once at start: if `up` recreates the Odoo
 # container (changed mount, new image, hardening), nginx must restart too or
@@ -2388,7 +2766,12 @@ echo "Checking database connection..."
 sleep 5
 
 ODOO_LOG=$(docker compose logs --tail=20 odoo 2>&1)
-if echo "$ODOO_LOG" | grep -q "password authentication failed"; then
+if [ "$SERVER_DATABASE" = external ] && grep -qiE "password authentication failed|certificate|no pg_hba.conf entry" <<< "$ODOO_LOG"; then
+    echo ""
+    echo -e "${RED}✗${NC} Odoo cannot log in to the database server. The check names the cause:"
+    echo "   bash scripts/external-db.sh check"
+    exit 1
+elif echo "$ODOO_LOG" | grep -q "password authentication failed"; then
     echo ""
     echo -e "${RED}✗${NC} Database password mismatch persists after sync."
     echo "  Your db volume was likely initialized with a different POSTGRES_USER."
@@ -2402,9 +2785,9 @@ fi
 # created there is no reason to leave it enabled.
 if [ "$MODE" = "server" ]; then
     LIST_DB_NOW=$(grep "^ODOO_LIST_DB=" .env | cut -d'=' -f2- | xargs)
-    DB_COUNT=$(docker compose exec -T db psql -U "$APP_ROLE" -d postgres -t -A -c \
-        "SELECT count(*) FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres');" \
-        </dev/null 2>/dev/null | tr -d '\r')
+    DB_COUNT=$(db_exec psql -U "$APP_ROLE" -d postgres -t -A -c \
+        "SELECT count(*) FROM pg_database WHERE $(db_list_where);" \
+        </dev/null 2>/dev/null | tr -d '\r') || DB_COUNT=0
     if [ "${LIST_DB_NOW:-True}" != "False" ] && [ "${DB_COUNT:-0}" -gt 0 ] 2>/dev/null; then
         echo ""
         echo -e "${YELLOW}!${NC} The Odoo database manager (/web/database/manager) is publicly reachable"
@@ -2683,6 +3066,13 @@ else
         echo "server on a closed network, and create its databases from bash manage.sh"
         echo "(d, then n) rather than in the browser. Once it has a domain name, run this"
         echo "setup again: it asks for the name and sets up HTTPS in the same run."
+    fi
+
+    if [ "$SERVER_DATABASE" = external ]; then
+        echo ""
+        echo "The database is on $DB_HOST_CHOICE (port $DB_PORT_CHOICE): $(db_protection_text "$DB_SSLMODE_CHOICE")."
+        echo "  • Its state, and that live updates (chat) still work:  bash scripts/external-db.sh check"
+        echo "  • Backups still run from this server: ePHEM's own databases there, plus the files here"
     fi
 
     echo ""

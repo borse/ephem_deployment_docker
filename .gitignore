@@ -28,6 +28,8 @@ nginx/active.conf
 nginx/active.conf.bak
 # proxy mode: the config written for the nginx on the proxy machine (addresses)
 nginx/proxy/
+# database on another server: its certificate authority file, put there by setup.sh
+/db-client/
 nginx/default.http-only.conf
 
 # OS / IDE
