@@ -1183,7 +1183,11 @@ v2_repo_screen() {  # v2_repo_screen INSTANCE SOURCE
             v2_t_add "Remote" "$(git -C "$dir" remote get-url origin 2>/dev/null)"
             v2_t_add "Last commit" "$(git -C "$dir" log -1 --format='%h %ad %s' --date=short 2>/dev/null)"
         else
-            v2_t_add "Git" "$YELLOW${V2_CS}not a git clone: it can only be renamed or removed here"
+            if [ "$src" = "$CORE_NAME" ] && [ -z "$(ls -A "$dir" 2>/dev/null)" ]; then
+                v2_t_add "Git" "$YELLOW${V2_CS}not downloaded yet: $(core_clone_cmd)"
+            else
+                v2_t_add "Git" "$YELLOW${V2_CS}not a git clone: it can only be renamed or removed here"
+            fi
         fi
         v2_t_add "Modules" "$(src_module_count "$dir")"
         v2_t_draw

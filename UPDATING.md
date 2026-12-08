@@ -50,6 +50,11 @@ What it delivers:
    answer had to be typed again. It now checks right after the first
    question, and as root it carries on after the install instead of asking
    for a new login.
+9. **A new server: one command once the deploy key has access.** Setup
+   starts ePHEM without the ePHEM modules while the key waits to be added,
+   and used to ask for a second full run afterwards. Now it is
+   `bash scripts/clone-addons.sh`: it downloads the modules and restarts
+   Odoo, and asks no questions. A second `bash setup.sh` still works too.
 
 Full description: README → Where the database is. For its administrator:
 HARDENING.md, section 5d.

@@ -1135,6 +1135,14 @@ sources_table() {  # sources_table PARENT
 ADDONS_CHANGED=0
 PICKED_SOURCE=""
 
+# What puts the ePHEM clone itself in place, in this mode.
+core_clone_cmd() {
+    case "$EPHEM_MODE" in
+        server|demo) echo "bash scripts/clone-addons.sh (once its deploy key has access)" ;;
+        *)           echo "bash setup.sh" ;;
+    esac
+}
+
 # Rewrite addons_path for the pinned Odoo, in place (single-file mount).
 addons_conf_refresh() {
     if odoo_conf_set_addons_path "$ODOO_CONF" "$ADDONS_DIR"; then
@@ -1251,7 +1259,7 @@ menu_addons() {
     sources_table "$parent"
     echo ""
     [ -d "$parent/$CORE_NAME/.git" ] || \
-        echo -e "  ${YELLOW}!${NC} $pname/$CORE_NAME is not a git clone yet: bash setup.sh clones ePHEM into it."
+        echo -e "  ${YELLOW}!${NC} $pname/$CORE_NAME is not a git clone yet: $(core_clone_cmd) clones ePHEM into it."
     addons_warn_duplicates "$parent" || echo ""
     case "$EPHEM_MODE" in
         server)
@@ -1468,7 +1476,7 @@ addons_add_source() {  # addons_add_source PARENT
     read -r -p "  Folder name [$dflt]: " NAME
     NAME="${NAME:-$dflt}"
     valid_source_name "$NAME" || { echo -e "  ${RED}✗${NC} Folder names: letters, digits, dot, dash and underscore, no leading dot."; return 1; }
-    [ "$NAME" = "$CORE_NAME" ] && { echo -e "  ${RED}✗${NC} $CORE_NAME is the ePHEM clone itself: bash setup.sh installs it."; return 1; }
+    [ "$NAME" = "$CORE_NAME" ] && { echo -e "  ${RED}✗${NC} $CORE_NAME is the ePHEM clone itself: $(core_clone_cmd) installs it."; return 1; }
     target="$parent/$NAME"
     if [ -e "$target" ]; then
         echo -e "  ${RED}✗${NC} $pname/$NAME already exists. Remove or rename it first (options 4 and 5)."

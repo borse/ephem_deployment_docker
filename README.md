@@ -925,11 +925,11 @@ git push
 
 The ePHEM custom modules live in a private repository.
 
-**For server deploy and demo (modes 1 & 2):** The setup script generates a machine-specific deploy key and displays it at the end of the first run. Email it to **`ephem@pheoc.com`** with your country/server name in the subject. Once the team grants access, run `bash setup.sh` again — it clones the modules automatically.
+**For server deploy and demo (modes 1 & 2):** The setup script generates a machine-specific deploy key and displays it at the end of the first run. Email it to **`ephem@pheoc.com`** with your country/server name in the subject. Once the team grants access, run `bash scripts/clone-addons.sh`: it downloads the modules and restarts Odoo, and asks no questions. (Running `bash setup.sh` again does the same download, after all of its questions.) Run before access is granted, it changes nothing and shows the key again.
 
 **For developers (mode 3):** You need collaborator access on `borse/ePHEM`. Request this from the ePHEM team before running setup. Once granted, the script clones using your personal SSH key.
 
-> **While waiting for access**, ePHEM runs with standard Odoo modules. You can create databases, configure users, and explore the interface. ePHEM-specific modules appear in **Apps** after access is granted and setup is re-run.
+> **While waiting for access**, ePHEM runs with standard Odoo modules. You can create databases, configure users, and explore the interface. ePHEM-specific modules appear in **Apps** after access is granted and `bash scripts/clone-addons.sh` has run. A database made before that needs **Apps → Update Apps List** once (developer mode) to see them.
 
 ### Adding more addons repositories
 
@@ -1404,6 +1404,7 @@ recognised from its files, and the menu offers to record it.
 | Duplicate a database | `bash manage.sh`, `d`, then `d`, or `bash scripts/duplicate-db.sh source target1 target2` |
 | Snapshot a tenant on a non-Docker VM | `bash scripts/vm-snapshot.sh` (on the VM) |
 | Update modules | `bash scripts/update-modules.sh` (multi-instance: `--instance 2`, acts on `ephem_2` with `odca2/`) |
+| Download the ePHEM modules once the deploy key has access | `bash scripts/clone-addons.sh` |
 | Re-run setup | `bash setup.sh` |
 
 > Press `Ctrl+C` to stop watching logs.
@@ -1579,7 +1580,8 @@ ephem-deploy/
 │   ├── external-db-check.py        ← The check itself, run inside a throwaway Odoo container
 │   ├── test-external-db.sh         ← Developer machine: tests of the above against a throwaway PostgreSQL with TLS
 │   ├── migrate-db-cluster.sh       ← One-time cluster rebuild for pre-Aug-2026 installs
-│   ├── clone-addons.sh             ← Clone addons after deploy key access is granted
+│   ├── clone-addons.sh             ← Server and demo: download the ePHEM modules once the deploy key has access, restart Odoo (asks nothing)
+│   ├── test-clone-addons.sh        ← Developer machine: tests of the above against stand-ins for GitHub and Docker
 │   └── request-addons-access.sh    ← Generate a deploy key manually
 │
 ├── backups/                        ← Backup files (auto-created)
