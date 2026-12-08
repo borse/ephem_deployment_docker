@@ -84,7 +84,7 @@
 
   <!-- ── Step boxes ───────────────────── -->
   <rect class="box-step1" x="18"  y="282" width="192" height="74" rx="6"/>
-  <text class="label-step" x="114" y="300" text-anchor="middle">Way in: port, nginx, proxy</text>
+  <text class="label-step" x="114" y="300" text-anchor="middle">Way in: nginx, proxy, port</text>
   <text class="label-step" x="114" y="317" text-anchor="middle">Database: here or elsewhere</text>
   <text class="label-step" x="114" y="334" text-anchor="middle">Deploy key, passwords</text>
   <text class="label-step" x="114" y="351" text-anchor="middle">Checks, then starts Odoo</text>

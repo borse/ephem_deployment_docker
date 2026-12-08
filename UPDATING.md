@@ -538,7 +538,8 @@ On an nginx server setup re-renders `nginx/active.conf` with the fixes
 change in `bash manage.sh`, Web access (`w`), `u` or `p`, re-renders it too.
 
 A **direct server behind another machine's nginx** moves to proxy mode in the
-same run: choose **3** at "How will people reach ePHEM?", then give this
+same run: choose **Reverse proxy on another machine** (2; it was 3 until
+December 2026) at "How will people reach ePHEM?", then give this
 server's LAN address, the proxy machine's address and the domain. The proxy's
 address may be left empty when it is not known: no firewall then, set
 `PROXY_FROM` in `.env` later and run `bash scripts/proxy-firewall.sh apply`

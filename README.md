@@ -199,9 +199,12 @@ After choosing **1**, setup asks how people will reach ePHEM:
 
 | Choice | Address | What runs |
 |---|---|---|
-| **1) Directly on a port** | `http://SERVER_IP:8069`, or the port you choose | Odoo only. No nginx, no domain, no SSL |
-| **2) nginx on ports 80/443** | `https://your.domain` or `http://SERVER_IP` | nginx in front of Odoo: domains, HTTPS, RPC blocking |
-| **3) Behind an nginx on another machine** | `https://your.domain`, served by that machine | Odoo only, with workers; the other machine's nginx holds the domain and HTTPS |
+| **1) Reverse proxy (nginx) on this server** | `https://your.domain` or `http://SERVER_IP` | Production. nginx in front of Odoo, on ports 80/443: domains, HTTPS, RPC blocking |
+| **2) Reverse proxy on another machine (nginx, Apache, etc.)** | `https://your.domain`, served by that machine | Production. Odoo only, with workers; the other machine's proxy holds the domain and HTTPS. Setup writes the config for an nginx there |
+| **3) No reverse proxy, Odoo on a port** | `http://SERVER_IP:8069`, or the port you choose | Training or temporary. Odoo only: no nginx, no domain, no HTTPS. Not recommended for real production |
+
+> The numbers changed in December 2026: direct access was 1, nginx 2 and the
+> other machine's proxy 3. Setup marks the one a server runs now, and Enter keeps it.
 
 The choice is saved as `SERVER_ACCESS` in `.env` (`direct`, `nginx` or `proxy`). To change
 your mind later, run `bash setup.sh` again, choose **1**, then another option.
@@ -216,12 +219,16 @@ inside the container stays 8069 whatever you choose: do not edit `xmlrpc_port`
 in `odoo.conf` for this, as the container's health check and the restart
 commands wait on 8069 inside the container and would never see Odoo come up.
 
-Direct access is plain HTTP, so passwords travel unencrypted. Use it on a closed
-network or VPN. Odoo then also answers `/xmlrpc` and `/jsonrpc` (nginx blocks
+Direct access (**No reverse proxy, Odoo on a port**) is for a training or a
+temporary setup, not for real production. It is plain HTTP, so passwords
+travel unencrypted: use it on a closed network or VPN. It is not the choice
+for a server behind another machine's proxy either (that is choice 2): Odoo
+would not trust that proxy's headers and would see every user as the proxy's
+address. Odoo then also answers `/xmlrpc` and `/jsonrpc` (nginx blocks
 them), and runs in threaded mode (`workers = 0`) so the live updates work on
 that port. The domain and SSL items in `bash manage.sh` need nginx and say so.
 
-**Behind an nginx on another machine** (`proxy`) is for a ministry that runs
+**Reverse proxy on another machine** (`proxy`) is for a ministry that runs
 its own edge proxy with the domain and the certificate, and passes requests
 to this server. Setup asks three things, saved in `.env`:
 
@@ -254,6 +261,26 @@ install it. It carries the same protections as the nginx this stack runs
 closed, Secure session cookie), plus gzip, HTTP/2 and a cache for the static
 files, and works on nginx 1.18 and newer. Changing the upload limit or the RPC
 endpoints in `bash manage.sh` rewrites it: copy it again then.
+
+The proxy does not have to be nginx. Apache, HAProxy or another reverse proxy
+works the same way for this server (same ports, same firewall), but setup
+writes no config for it: whoever runs it writes one, with the nginx file as
+the list of what it must do.
+
+- Send every request to `PROXY_BIND_HOST:8069`, and `/websocket` to
+  `PROXY_BIND_HOST:8072` with the WebSocket upgrade. Without the second, chat
+  and live updates stop.
+- Set `X-Forwarded-Host` to the domain, `X-Forwarded-Proto` to `https`, and
+  `X-Forwarded-For` to the client's address (set, not appended: whatever a
+  client wrote there must not count). Odoo reads the other two only when
+  `X-Forwarded-Host` is there.
+- Carry the protections of the nginx file, which Odoo does not have on its
+  own: `/web/database/` refused, the RPC endpoints refused (or open to the
+  addresses you allow), logins throttled, the security headers, `Secure` on
+  the session cookie, and an upload limit.
+
+The upload limit and RPC settings in `bash manage.sh` change the nginx file
+only: with another proxy, change them in its own config.
 
 ### Where the database is
 

@@ -27,7 +27,8 @@ What this means in practice:
   laptop or an office VM, never on a server. `DEV_BIND_HOST=127.0.0.1` in
   `.env` keeps a developer instance on the machine itself.
 - **Direct access** (`SERVER_ACCESS=direct`) is the same raw Odoo, chosen on
-  purpose: no HTTPS, no login throttle, RPC endpoints open. `setup.sh` asks
+  purpose: no HTTPS, no login throttle, RPC endpoints open. It is for a
+  training or a temporary setup, not for real production. `setup.sh` asks
   which address of the server answers; give the one of the closed network or
   the VPN, not "every address", on a server that also has a public one.
 - ufw still fully protects everything that is *not* Docker: use it for SSH.

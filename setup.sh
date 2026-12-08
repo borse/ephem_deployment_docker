@@ -880,20 +880,32 @@ if [ "$MODE" = "server" ]; then
     echo ""
     echo "How will people reach ePHEM?"
     echo ""
-    echo -e "  ${BOLD}1)${NC} Directly on a port of this server  — http://SERVER_IP:PORT (8069 by default), no nginx, no domain, no SSL"
-    echo -e "  ${BOLD}2)${NC} nginx on ports 80/443  — domains and HTTPS (Let's Encrypt)"
-    echo -e "  ${BOLD}3)${NC} Behind an nginx on another machine: that machine holds the domain and HTTPS, this one runs Odoo"
+    # Production first, the unprotected one last. The numbers changed in
+    # December 2026 (direct was 1, nginx 2, the other machine 3), so a server
+    # that already has a way in sees it marked: an old habit or an old note
+    # must not switch it without a word.
+    NOW_NGINX=""; NOW_PROXY=""; NOW_DIRECT=""
+    case "$(env_get SERVER_ACCESS)" in
+        nginx)  NOW_NGINX="  ${CYAN}← this server now${NC}" ;;
+        proxy)  NOW_PROXY="  ${CYAN}← this server now${NC}" ;;
+        direct) NOW_DIRECT="  ${CYAN}← this server now${NC}" ;;
+    esac
+    echo -e "  ${BOLD}1)${NC} Reverse proxy (nginx) on this server  — production: your domain and HTTPS (Let's Encrypt), on ports 80/443$NOW_NGINX"
+    echo -e "  ${BOLD}2)${NC} Reverse proxy on another machine (nginx, Apache, etc.)  — production: that machine holds the domain and HTTPS, this server runs Odoo only$NOW_PROXY"
+    echo "     Setup writes the config for an nginx there. Another proxy needs the same rules written by hand."
+    echo -e "  ${BOLD}3)${NC} No reverse proxy, Odoo on a port  — training or temporary: http://SERVER_IP:PORT (8069 by default), no domain, no HTTPS$NOW_DIRECT"
+    echo "     Not recommended for real production. Not for a server behind another machine's proxy either: that is 2."
     echo ""
     case "$(server_access)" in
-        direct) DEFAULT_ACCESS=1 ;;
-        proxy)  DEFAULT_ACCESS=3 ;;
-        *)      DEFAULT_ACCESS=2 ;;
+        direct) DEFAULT_ACCESS=3 ;;
+        proxy)  DEFAULT_ACCESS=2 ;;
+        *)      DEFAULT_ACCESS=1 ;;
     esac
     read -p "Choose [1-3] (Enter keeps $DEFAULT_ACCESS): " ACCESS_CHOICE
     case "${ACCESS_CHOICE:-$DEFAULT_ACCESS}" in
-        1) SERVER_ACCESS=direct ;;
-        2) SERVER_ACCESS=nginx ;;
-        3) SERVER_ACCESS=proxy ;;
+        1) SERVER_ACCESS=nginx ;;
+        2) SERVER_ACCESS=proxy ;;
+        3) SERVER_ACCESS=direct ;;
         *)
             echo -e "${RED}✗${NC} Invalid choice. Run the script again and choose 1, 2 or 3."
             exit 1
@@ -933,8 +945,9 @@ if [ "$MODE" = "server" ]; then
         echo ""
         echo "  Reached this way Odoo has no HTTPS and no login throttle, and its RPC"
         echo "  endpoints are open: every password crosses the network readable. That is"
-        echo "  for a closed network, a VPN or a training room. On the internet, choose"
-        echo "  nginx (2) instead."
+        echo "  for a training or a temporary setup on a closed network or a VPN, not for"
+        echo "  real production. On the internet, choose the reverse proxy on this server"
+        echo "  (1) instead."
         if [ "$(detect_platform)" = linux ] && command -v ip >/dev/null 2>&1; then
             LOCAL_IPS=()
             mapfile -t LOCAL_IPS < <(ip -o -4 addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}')
@@ -973,9 +986,9 @@ if [ "$MODE" = "server" ]; then
         #   PROXY_DOMAIN     the domain the proxy serves, for the config it
         #                    needs (nginx/proxy/PROXY_DOMAIN.conf).
         echo ""
-        echo "  The other machine's nginx keeps the domain and the certificate and"
-        echo "  passes requests to Odoo here. Odoo then runs with workers and trusts"
-        echo "  that nginx's forwarded headers, so only that machine may reach it."
+        echo "  The other machine's reverse proxy keeps the domain and the certificate"
+        echo "  and passes requests to Odoo here. Odoo then runs with workers and trusts"
+        echo "  that proxy's forwarded headers, so only that machine may reach it."
         echo ""
         LOCAL_IPS=()
         if command -v ip >/dev/null 2>&1; then
@@ -3019,16 +3032,18 @@ else
         echo "  the container stays 8069, so leave xmlrpc_port in odoo.conf alone)."
         echo "  Plain HTTP: keep it on a closed network or VPN."
         echo ""
-        echo "  Domains and HTTPS later:  bash setup.sh → 1) Server deploy → 2) nginx"
+        echo "  Domains and HTTPS later:  bash setup.sh → 1) Server deploy → 1) Reverse proxy (nginx) on this server"
     elif [ "$SERVER_ACCESS" = proxy ]; then
-        echo "Your site is served by the nginx on the proxy machine ($PROXY_FROM):"
+        echo "Your site is served by the reverse proxy on the proxy machine ($PROXY_FROM):"
         echo "  https://$PROXY_DOMAIN"
         echo ""
-        echo "  That nginx needs the config this setup wrote. Copy it there; the first"
+        echo "  An nginx there needs the config this setup wrote. Copy it there; the first"
         echo "  lines of the file say how to install it:"
         echo "    ${PROXY_CONF_FILE:-nginx/proxy/$PROXY_DOMAIN.conf (not written, see above)}"
         echo "  It changes when the upload limit or the RPC endpoints change in"
         echo "  bash manage.sh: copy it again then."
+        echo "  Another proxy (Apache, HAProxy…): no config is written for it. That file"
+        echo "  is the list of what it must do, and README → Mode 1 says it in words."
         echo ""
         if [ -n "$PROXY_FROM" ]; then
             echo "  Odoo answers $PROXY_BIND_HOST:8069 (web) and :8072 (live updates) for $PROXY_FROM"

@@ -65,7 +65,7 @@ nginx_in_use() {
         direct)
             echo -e "\033[0;31m✗\033[0m This server runs without nginx: Odoo is reached directly on port 8069"
             echo "  (SERVER_ACCESS=direct in .env). Domains and SSL need nginx. To switch:"
-            echo "    bash setup.sh   → 1) Server deploy → 2) nginx on ports 80/443"
+            echo "    bash setup.sh   → 1) Server deploy → 1) Reverse proxy (nginx) on this server"
             return 1 ;;
         proxy)
             echo -e "\033[0;31m✗\033[0m This server sits behind an nginx on another machine (SERVER_ACCESS=proxy"
