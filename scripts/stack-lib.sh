@@ -406,7 +406,7 @@ image_releases() {
 # was not recreated after the pin, or the pull failed).
 running_image_text() {
     local run pin
-    run=$(running_image_version "$1")
+    run=$(running_image_version "${1:-}")
     [ -n "$run" ] || { echo "not running"; return 0; }
     pin=$(env_get EPHEM_IMAGE_TAG)
     if [ -n "$pin" ] && [ "$run" != "$pin" ]; then
