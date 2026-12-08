@@ -45,6 +45,11 @@ What it delivers:
    live updates), headers, cookie flags, closed paths, upload limit and
    gzip, but no login throttle, which Apache does not ship. The nginx file
    itself is unchanged apart from its first lines: no need to copy it again.
+8. **A new server: Docker is checked before the questions.** Setup used to
+   ask everything, then find Docker missing, install it and stop: every
+   answer had to be typed again. It now checks right after the first
+   question, and as root it carries on after the install instead of asking
+   for a new login.
 
 Full description: README → Where the database is. For its administrator:
 HARDENING.md, section 5d.

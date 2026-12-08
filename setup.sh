@@ -462,7 +462,11 @@ wait_for_docker() {
 # Make sure a working Docker Engine + Compose v2 exist BEFORE the rest of setup.
 # Installing is opt-in (always asks first). On macOS/Windows/WSL, Docker Desktop
 # is a GUI app on the host, so there we can only guide + wait for it to come up.
+# Called twice (after the mode question, and after the macOS native question):
+# the second call returns at once when the first one did the work.
+DOCKER_READY=false
 ensure_docker_ready() {
+    [ "$DOCKER_READY" = true ] && return 0
     local plat SUDO=""
     plat="$(detect_platform)"
     [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
@@ -500,7 +504,10 @@ ensure_docker_ready() {
                     echo -e "  ${GREEN}✓${NC} Docker Engine installed"
                     $SUDO systemctl enable --now docker >/dev/null 2>&1 \
                         || $SUDO service docker start >/dev/null 2>&1 || true
-                    if ! groups 2>/dev/null | grep -q '\bdocker\b'; then
+                    # root reaches Docker without the group, so the run goes
+                    # on. Anyone else is added to it, and the group only
+                    # counts from the next login: the run has to stop here.
+                    if [ "$(id -u)" -ne 0 ] && ! groups 2>/dev/null | grep -q '\bdocker\b'; then
                         $SUDO usermod -aG docker "$USER" 2>/dev/null || true
                         echo ""
                         echo -e "  ${YELLOW}!${NC} Added '$USER' to the docker group — this needs a full re-login."
@@ -580,7 +587,7 @@ ensure_docker_ready() {
                 $SUDO systemctl start docker >/dev/null 2>&1 \
                     || $SUDO service docker start >/dev/null 2>&1 || true
                 if ! docker info >/dev/null 2>&1; then
-                    if ! groups 2>/dev/null | grep -q '\bdocker\b'; then
+                    if [ "$(id -u)" -ne 0 ] && ! groups 2>/dev/null | grep -q '\bdocker\b'; then
                         echo -e "  ${YELLOW}!${NC} '$USER' isn't in the docker group:  sudo usermod -aG docker $USER"
                         echo "     Then log out/in and re-run: bash setup.sh"
                     else
@@ -602,6 +609,7 @@ ensure_docker_ready() {
     fi
 
     echo -e "${GREEN}✓${NC} Docker is installed, running, and Compose v2 is available"
+    DOCKER_READY=true
 }
 
 # ── Multi-instance addons folders ─────────────
@@ -809,6 +817,19 @@ case "${MODE_CHOICE:-}" in
         exit 1
         ;;
 esac
+
+# ── Prerequisite: Docker, before the questions ─
+# Checked here, as soon as the mode is known and before anything else is
+# asked. Installing Docker can end the run (a user who is not root has to log
+# in again before the docker group counts), and that used to happen after the
+# last question: every answer was typed for nothing and had to be typed again.
+# One case waits: a developer on macOS may still choose the native setup,
+# which needs no Docker. That question comes further down, and Docker is
+# checked right after it.
+if [ "$MODE" != developer ] || [ "$PLATFORM" != mac ]; then
+    echo ""
+    ensure_docker_ready
+fi
 
 # ── Server: how people reach Odoo ─────────────
 # SERVER_ACCESS in .env (saved at the end, with EPHEM_MODE). Running setup
@@ -1390,8 +1411,10 @@ echo ""
 echo "─────────────────────────────────────────"
 
 # ── Prerequisite: make sure Docker is installed, running, and has Compose v2 ──
-# (Offers to install it on Linux/Mac; guides + waits on WSL/Windows.) Runs before
-# the developer block because multi-instance dev uses Docker inside that block.
+# (Offers to install it on Linux/Mac; guides + waits on WSL/Windows.) Already
+# done after the mode question, except for a developer on macOS who chose
+# Docker just above. Runs before the developer block because multi-instance
+# dev uses Docker inside that block.
 ensure_docker_ready
 
 # ── Server: the database changes place ────────
