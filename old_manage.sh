@@ -774,7 +774,8 @@ menu_status() {
         echo "  none: Odoo is reached directly on port $(direct_port), no nginx (SERVER_ACCESS=direct)"
     elif [ "$(server_access)" = proxy ]; then
         echo "  on the proxy machine ($(env_get PROXY_FROM)), which serves https://$(env_get PROXY_DOMAIN)"
-        echo "  Its nginx config: $(proxy_conf_path "$(env_get PROXY_DOMAIN)")"
+        echo "  Its config, for nginx: $(proxy_conf_path "$(env_get PROXY_DOMAIN)")"
+        echo "  and for Apache:        $(proxy_conf_path_apache "$(env_get PROXY_DOMAIN)")"
         bash "$SCRIPT_DIR/scripts/proxy-firewall.sh" check || true
     elif ssl_is_configured; then
         certs_refresh
@@ -2314,6 +2315,8 @@ nginx_setting_apply() {  # nginx_setting_apply KEY VALUE
         if render_proxy_conf; then
             echo -e "  ${GREEN}✓${NC} Written. Copy it to the proxy machine and reload its nginx"
             echo "     (sudo nginx -t && sudo systemctl reload nginx): only then is it in force."
+            echo "     An Apache there takes $(proxy_conf_path_apache "$(env_get PROXY_DOMAIN)")"
+            echo "     (sudo apachectl configtest && sudo systemctl reload apache2)."
             return 0
         fi
         set_env_key "$KEY" "$PREV"
@@ -2978,8 +2981,8 @@ menu_rpc() {
         echo -e "${CYAN}${BOLD}RPC endpoints${NC} (/xmlrpc, /jsonrpc), on the proxy machine"
         echo ""
         echo "  $(env_get PROXY_DOMAIN): $(rpc_domain_state "$(env_get PROXY_DOMAIN)")"
-        echo "  Written into $(proxy_conf_path "$(env_get PROXY_DOMAIN)"), in force"
-        echo "  once that nginx loads it."
+        echo "  Written into $(proxy_conf_path "$(env_get PROXY_DOMAIN)") (nginx)"
+        echo "  and its .apache.conf twin, in force once the proxy machine loads it."
         echo ""
         menu_rpc_default
         return 0

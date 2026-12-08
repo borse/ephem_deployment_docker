@@ -200,7 +200,7 @@ After choosing **1**, setup asks how people will reach ePHEM:
 | Choice | Address | What runs |
 |---|---|---|
 | **1) Reverse proxy (nginx) on this server** | `https://your.domain` or `http://SERVER_IP` | Production. nginx in front of Odoo, on ports 80/443: domains, HTTPS, RPC blocking |
-| **2) Reverse proxy on another machine (nginx, Apache, etc.)** | `https://your.domain`, served by that machine | Production. Odoo only, with workers; the other machine's proxy holds the domain and HTTPS. Setup writes the config for an nginx there |
+| **2) Reverse proxy on another machine (nginx, Apache, etc.)** | `https://your.domain`, served by that machine | Production. Odoo only, with workers; the other machine's proxy holds the domain and HTTPS. Setup writes the config for it, for nginx and for Apache |
 | **3) No reverse proxy, Odoo on a port** | `http://SERVER_IP:8069`, or the port you choose | Training or temporary. Odoo only: no nginx, no domain, no HTTPS. Not recommended for real production |
 
 > The numbers changed in December 2026: direct access was 1, nginx 2 and the
@@ -254,22 +254,36 @@ connected to Odoo (the proxy holds the live update connections open while
 anyone is logged in). Put its address in `.env` as `PROXY_FROM=` and run
 `bash scripts/proxy-firewall.sh apply`.
 
-The proxy machine needs a matching nginx config, and setup writes it:
-`nginx/proxy/PROXY_DOMAIN.conf`. Copy it there; its first lines say how to
-install it. It carries the same protections as the nginx this stack runs
-(security headers, login throttle, RPC endpoints closed, database manager
-closed, Secure session cookie), plus gzip, HTTP/2 and a cache for the static
-files, and works on nginx 1.18 and newer. Changing the upload limit or the RPC
-endpoints in `bash manage.sh` rewrites it: copy it again then.
+The proxy machine needs a matching config, and setup writes it twice, with
+this server's address and the domain already in it. Copy the one for what
+that machine runs; its first lines say how to install it and which two ports
+of this server it must reach.
 
-The proxy does not have to be nginx. Apache, HAProxy or another reverse proxy
-works the same way for this server (same ports, same firewall), but setup
-writes no config for it: whoever runs it writes one, with the nginx file as
-the list of what it must do.
+| File | For | What it carries |
+|---|---|---|
+| `nginx/proxy/PROXY_DOMAIN.conf` | nginx 1.18 and newer | The protections of the nginx this stack runs (security headers, login throttle, RPC endpoints closed, database manager closed, Secure session cookie), plus gzip, HTTP/2 and a cache for the static files |
+| `nginx/proxy/PROXY_DOMAIN.apache.conf` | Apache 2.4 (checked on 2.4.52) | The same headers, cookie flags, closed paths, upload limit, gzip and HTTP/2. **No login throttle and no flood limit**: Apache ships no limit on requests per address. On the internet, add `mod_evasive`, `mod_qos` or fail2ban on that machine. No cache for the static files |
 
-- Send every request to `PROXY_BIND_HOST:8069`, and `/websocket` to
-  `PROXY_BIND_HOST:8072` with the WebSocket upgrade. Without the second, chat
-  and live updates stop.
+Changing the upload limit or the RPC endpoints in `bash manage.sh` rewrites
+both: copy the file again then. `bash scripts/test-proxy-apache.sh` runs the
+Apache one in a real Apache on a developer machine.
+
+Whatever the proxy, it must reach two ports of this server, on
+`PROXY_BIND_HOST`:
+
+| Port | What |
+|---|---|
+| 8069 | the site itself |
+| 8072 | chat, notifications and live updates (`/websocket`) |
+
+With 8069 alone the site opens and the chat stays silent.
+
+For HAProxy, a cloud load balancer or another reverse proxy, setup writes
+nothing: whoever runs it writes its config, with the two files above as the
+list of what it must do.
+
+- Send every request to port 8069, and everything under `/websocket` to
+  port 8072, with the WebSocket upgrade.
 - Set `X-Forwarded-Host` to the domain, `X-Forwarded-Proto` to `https`, and
   `X-Forwarded-For` to the client's address (set, not appended: whatever a
   client wrote there must not count). Odoo reads the other two only when
@@ -279,8 +293,8 @@ the list of what it must do.
   addresses you allow), logins throttled, the security headers, `Secure` on
   the session cookie, and an upload limit.
 
-The upload limit and RPC settings in `bash manage.sh` change the nginx file
-only: with another proxy, change them in its own config.
+The upload limit and RPC settings in `bash manage.sh` change the two written
+files only: with another proxy, change them in its own config.
 
 ### Where the database is
 

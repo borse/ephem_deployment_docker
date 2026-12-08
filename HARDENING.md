@@ -49,6 +49,11 @@ What this means in practice:
   answers another machine. They also drop a connection sent for the
   container's own address through the server, which Docker before version
   28 lets through from a machine on the same network segment.
+  setup.sh writes that proxy's config for nginx and for Apache
+  (`nginx/proxy/`). The Apache one has **no login throttle and no flood
+  limit**, because Apache ships no limit on requests per address: on the
+  internet, add `mod_evasive`, `mod_qos` or fail2ban on that machine, or use
+  nginx there.
 - **Keep Docker at version 28 or later.** Before it, such a machine reaches
   a published container port whatever address the port is published on: a
   port on `127.0.0.1`, on a VPN address (`DIRECT_BIND_HOST`) or behind the

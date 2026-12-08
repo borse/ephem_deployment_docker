@@ -222,6 +222,7 @@ ephem_mode_save() {  # ephem_mode_save MODE
 #           here. Odoo runs workers with proxy_mode, scripts/proxy-firewall.sh
 #           lets only PROXY_FROM reach the two ports, and
 #           nginx/proxy/PROXY_DOMAIN.conf is the config for that nginx
+#           (PROXY_DOMAIN.apache.conf when that machine runs Apache)
 server_access() {
     case "$(env_get SERVER_ACCESS)" in
         direct) echo direct ;;

@@ -32,6 +32,19 @@ What it delivers:
    newer `pg_dump` than the server, used to end with "psql reported N error
    line(s)" although nothing was wrong. Those two cases are now said in one
    plain line and no longer counted as errors.
+6. **The ways in are listed production first.** "How will people reach
+   ePHEM?" now reads: 1) reverse proxy (nginx) on this server, 2) reverse
+   proxy on another machine, 3) no reverse proxy, Odoo on a port, which is
+   named for what it is: a training or a temporary setup. Before, direct
+   access was 1, nginx 2 and the other machine 3. Nothing changes on a
+   server: setup marks the one it runs now, and Enter keeps it.
+7. **A proxy machine that runs Apache gets its config too.** Servers behind
+   another machine's proxy (`SERVER_ACCESS=proxy`): next to
+   `nginx/proxy/DOMAIN.conf`, the next setup run or setting change writes
+   `nginx/proxy/DOMAIN.apache.conf`. Same ports (8069, and 8072 for chat and
+   live updates), headers, cookie flags, closed paths, upload limit and
+   gzip, but no login throttle, which Apache does not ship. The nginx file
+   itself is unchanged apart from its first lines: no need to copy it again.
 
 Full description: README → Where the database is. For its administrator:
 HARDENING.md, section 5d.

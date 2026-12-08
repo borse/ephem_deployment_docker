@@ -889,9 +889,10 @@ valid_ipv4() {  # a single IPv4 address, no prefix
     printf '%s' "$1" | grep -Eq "^($o\.){3}$o\$"
 }
 
-# Writes nginx/proxy/$PROXY_DOMAIN.conf from .env. Refuses (1), writing
-# nothing, when the domain or the address is missing or malformed: both end
-# up inside the config.
+# Writes nginx/proxy/$PROXY_DOMAIN.conf (nginx) and, next to it,
+# $PROXY_DOMAIN.apache.conf (Apache) from .env: the proxy machine takes the
+# one for what it runs. Refuses (1), writing nothing, when the domain or the
+# address is missing or malformed: both end up inside the configs.
 render_proxy_conf() {
     local d bind max p rpc f tmp
     d="$(_env_val PROXY_DOMAIN)"; bind="$(_env_val PROXY_BIND_HOST)"
@@ -915,8 +916,17 @@ render_proxy_conf() {
         | sed -e "s|@D@|$d|g" -e "s|@P@|$p|g" -e "s|@BIND@|$bind|g" -e "s|@MAX@|$max|g" \
               -e "s|@DATE@|$(date '+%Y-%m-%d %H:%M')|g" \
         | awk -v block="$rpc" '$0 == "@RPC@" { print block; next } { print }' > "$tmp"
-    cp "$tmp" "$f" && rm -f "$tmp"
-    chmod 644 "$f"
+    cp "$tmp" "$f" && rm -f "$tmp" && chmod 644 "$f" || return 1
+    # The same settings for an Apache.
+    rpc="$(_render_rpc_block_apache "$d")"
+    f="$(proxy_conf_path_apache "$d")"
+    tmp="$(mktemp)"
+    _proxy_conf_template_apache \
+        | sed -e "s|@D@|$d|g" -e "s|@P@|$p|g" -e "s|@BIND@|$bind|g" -e "s|@MAX@|$max|g" \
+              -e "s|@MAXBYTES@|$(_max_upload_bytes "$max")|g" \
+              -e "s|@DATE@|$(date '+%Y-%m-%d %H:%M')|g" \
+        | BLOCK="$rpc" awk '$0 == "@RPC@" { print ENVIRON["BLOCK"]; next } { print }' > "$tmp"
+    cp "$tmp" "$f" && rm -f "$tmp" && chmod 644 "$f" || return 1
 }
 
 # The config with @placeholders@, in a quoted heredoc so that every nginx
@@ -931,6 +941,14 @@ _proxy_conf_template() {
 # that server's .env (PROXY_DOMAIN, PROXY_BIND_HOST, NGINX_MAX_UPLOAD,
 # NGINX_RPC_ALLOW, NGINX_RPC_OPEN) and bash manage.sh rewrites this file when
 # one changes. Edit there and copy the file again; a hand edit here is lost.
+#
+# For a proxy machine that runs nginx. One that runs Apache takes
+# @D@.apache.conf, written next to this file. Use one of the two, never both.
+#
+# What this machine must reach on the Odoo server:
+#   @BIND@ port 8069   the site itself
+#   @BIND@ port 8072   chat, notifications and live updates (/websocket)
+# Both, or the site opens and the chat stays silent.
 #
 # Install on the proxy machine:
 #   sudo nginx -v           (1.25.1 or newer: see the note on listen below)
@@ -1204,6 +1222,250 @@ server {
     }
 }
 PROXYEOF
+}
+
+# ── Proxy mode: the same config for an Apache ──
+#
+# Written next to the nginx one, as nginx/proxy/DOMAIN.apache.conf, from the
+# same .env settings: a ministry's proxy machine is as often Apache as nginx.
+# It routes the same two ports and carries the same headers, cookie flags,
+# closed paths, upload limit and gzip. What it cannot carry is said in its
+# own header: Apache ships no limit on requests per address, so logins are
+# not throttled there, and no copy of the static files is kept.
+#
+# Three things Apache does its own way, each found by running it:
+#   upload limit   LimitRequestBody is not applied to proxied requests
+#                  (2.4.52), so the declared Content-Length is compared in a
+#                  rewrite condition. `expr`, not `-gt`: the latter counts in
+#                  32 bits and a limit of 2G or more would refuse everything
+#   forwarded      mod_proxy adds its values to whatever the client sent in
+#                  X-Forwarded-For and X-Forwarded-Host, so the client's are
+#                  removed first
+#   websocket      chosen by the Upgrade header, the form every 2.4 knows;
+#                  the other URLs under /websocket go to 8072 as plain HTTP
+
+proxy_conf_path_apache() {  # proxy_conf_path_apache DOMAIN
+    printf '%s/nginx/proxy/%s.apache.conf' "$EPHEM_ROOT" "$1"
+}
+
+# max_upload's two forms in bytes: 100M → 104857600, 2G → 2147483648.
+_max_upload_bytes() {  # _max_upload_bytes SIZE
+    local v="$1" n
+    n="${v%[MmGg]}"
+    case "$v" in
+        *[Gg]) echo $(( 10#$n * 1073741824 )) ;;
+        *)     echo $(( 10#$n * 1048576 )) ;;
+    esac
+}
+
+# The decision of _render_rpc_block, in Apache's words. The pattern allows
+# for repeated slashes: Apache before 2.4.39 does not merge them.
+_render_rpc_block_apache() {  # _render_rpc_block_apache DOMAIN
+    local d="${1:-}" allow
+    echo '    <LocationMatch "^/+([^/]+/+)?(xmlrpc|jsonrpc)">'
+    if [ -n "$d" ] && rpc_domain_open "$d"; then
+        echo "        # $d is listed in NGINX_RPC_OPEN (.env): every address may call in"
+        echo '        Require all granted'
+    else
+        # 2>/dev/null: the nginx render just said which entries are invalid.
+        allow="$(rpc_allow 2>/dev/null)"
+        case "$allow" in
+            "")
+                echo '        # Blocked (NGINX_RPC_ALLOW is empty in .env)'
+                echo '        Require all denied'
+                ;;
+            all)
+                echo '        # NGINX_RPC_ALLOW=all in .env: every address may call in'
+                echo '        Require all granted'
+                ;;
+            *)
+                echo '        # NGINX_RPC_ALLOW in .env: only these addresses may call in'
+                echo "        Require ip $allow"
+                ;;
+        esac
+    fi
+    echo '    </LocationMatch>'
+}
+
+# The config with @placeholders@, in a quoted heredoc so that $1 and
+# ${APACHE_LOG_DIR} stay as written.
+_proxy_conf_template_apache() {
+    cat <<'APACHEEOF'
+# ──────────────────────────────────────────────
+# @D@: the Apache on the proxy machine, in front of ePHEM (Odoo 18) on
+# @BIND@ (ephem-deploy, SERVER_ACCESS=proxy).
+#
+# GENERATED by ephem-deploy on the Odoo server, @DATE@. Its settings live in
+# that server's .env (PROXY_DOMAIN, PROXY_BIND_HOST, NGINX_MAX_UPLOAD,
+# NGINX_RPC_ALLOW, NGINX_RPC_OPEN) and bash manage.sh rewrites this file when
+# one changes. Edit there and copy the file again; a hand edit here is lost.
+#
+# For a proxy machine that runs Apache. One that runs nginx takes @D@.conf,
+# written next to this file. Use one of the two, never both.
+#
+# What this machine must reach on the Odoo server:
+#   @BIND@ port 8069   the site itself
+#   @BIND@ port 8072   chat, notifications and live updates (/websocket)
+# Both, or the site opens and the chat stays silent.
+#
+# Install on the proxy machine (Debian or Ubuntu):
+#   sudo a2enmod ssl proxy proxy_http proxy_wstunnel rewrite headers deflate http2
+#   sudo cp @D@.apache.conf /etc/apache2/sites-available/@D@.conf
+#   sudo a2ensite @D@
+#   sudo apachectl configtest && sudo systemctl reload apache2
+# On RHEL, Alma or Rocky: sudo dnf install mod_ssl, copy the file to
+# /etc/httpd/conf.d/@D@.conf and write logs/ in place of ${APACHE_LOG_DIR}/
+# in the two log lines.
+# The certificate is expected where certbot puts it
+# (/etc/letsencrypt/live/@D@/); change the two SSLCertificate lines if this
+# machine keeps it elsewhere.
+# Checked on Apache 2.4.52 (Ubuntu 22.04), not on older ones.
+#
+# What the nginx file does and this one cannot, with the modules Apache
+# ships:
+#   - No limit on requests per address: logins are not throttled here and a
+#     flood is not slowed down. On the internet, add mod_evasive, mod_qos or
+#     fail2ban on this machine.
+#   - No copy of the static files is kept on this machine. Browsers keep
+#     their own.
+# ──────────────────────────────────────────────
+
+# Timing in the access log: us = the time the whole request took, in
+# microseconds. Apache cannot log Odoo's own share of it.
+LogFormat "%a %t \"%r\" %>s %B us=%D \"%{Referer}i\" \"%{User-Agent}i\"" @P@_timing
+
+# ── HTTP: redirect only ───────────────────────
+<VirtualHost *:80>
+    ServerName @D@
+    ServerSignature Off
+    Redirect permanent / https://@D@/
+</VirtualHost>
+
+# ── HTTPS ─────────────────────────────────────
+<VirtualHost *:443>
+    ServerName @D@
+    # No Apache version on its error pages. The Server header belongs to the
+    # whole Apache: ServerTokens Prod in its main config shortens it.
+    ServerSignature Off
+
+    # HTTP/2 where this Apache has it (mod_http2, not with the prefork MPM).
+    <IfModule http2_module>
+        Protocols h2 http/1.1
+    </IfModule>
+
+    SSLEngine on
+    SSLCertificateFile    /etc/letsencrypt/live/@D@/fullchain.pem
+    SSLCertificateKeyFile /etc/letsencrypt/live/@D@/privkey.pem
+
+    # Mozilla "intermediate": TLS 1.2 with forward secrecy and AEAD ciphers
+    # only, TLS 1.3 with its own fixed suites; the client picks among them.
+    SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1
+    SSLCipherSuite ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
+    SSLHonorCipherOrder off
+    SSLSessionTickets off
+
+    # ── Security headers ──────────────────────
+    # HSTS: browsers never try plain HTTP again for a year, so the session
+    # cookie and the tokens in emailed links cannot leak on a first hop over
+    # port 80. includeSubDomains left out: names under this one are not ours
+    # to promise.
+    # "always": also on the answers Apache makes itself (403, 503).
+    Header always set Strict-Transport-Security "max-age=31536000"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+    Header always set Permissions-Policy "geolocation=(self), camera=(self), microphone=(self), payment=(), usb=()"
+    Header always set X-Permitted-Cross-Domain-Policies "none"
+    # Odoo sends these two itself on some answers, with the same values; one
+    # copy only, the one above, so no scanner reports a duplicate header.
+    Header unset X-Frame-Options
+    Header unset X-Content-Type-Options
+    # Odoo's own Server header names its Python version. Without it Apache
+    # sends its own.
+    Header unset Server
+    # Odoo sends its own Content-Security-Policy on pages (frame-ancestors)
+    # and on files (default-src 'none', which stops an uploaded HTML or SVG
+    # file from running scripts). Ours goes only on answers that carry none,
+    # so Odoo's file policy is never replaced.
+    Header setifempty Content-Security-Policy "frame-ancestors 'self'"
+    # Odoo 18 never marks its cookies Secure and sets no SameSite
+    # (session_id is already HttpOnly). This adds both to every cookie it
+    # sets. Lax: sent when someone follows a link to the site, never with a
+    # request another site makes on its own.
+    Header edit Set-Cookie ^(.*)$ "$1; Secure; SameSite=Lax"
+
+    # ── To Odoo ───────────────────────────────
+    # X-Forwarded-Host is what makes Odoo apply proxy_mode: without it Odoo
+    # ignores every X-Forwarded header, sees all users as this machine's
+    # address and believes the site is plain HTTP. Apache adds it and
+    # X-Forwarded-For itself, but to whatever a client wrote there: the
+    # client's are removed first, so nothing a client writes counts.
+    ProxyRequests Off
+    ProxyPreserveHost On
+    RequestHeader unset X-Forwarded-For
+    RequestHeader unset X-Forwarded-Host
+    RequestHeader unset X-Forwarded-Server
+    RequestHeader set X-Forwarded-Proto "https"
+    # Odoo's slow work (reports, imports) may take this long, in seconds.
+    ProxyTimeout 720
+
+    RewriteEngine On
+    # Upload limit: @MAX@, in bytes. Apache does not apply LimitRequestBody
+    # to what it passes on (2.4.52), so the size the client declares is
+    # compared here, before anything is read. The LimitRequestBody line is
+    # for an Apache that does apply it.
+    RewriteCond expr "%{HTTP:Content-Length} -gt @MAXBYTES@"
+    RewriteRule ^ - [R=413,L]
+    LimitRequestBody @MAXBYTES@
+
+    # Live updates (bus, chat, notifications): Odoo serves them on a port of
+    # their own. The websocket itself, then the few plain requests under the
+    # same path, then everything else. No connection is kept for reuse:
+    # Odoo's web workers close theirs after every answer.
+    # connectiontimeout: fail fast when Odoo is not there.
+    RewriteCond %{HTTP:Upgrade} websocket [NC]
+    RewriteRule ^/websocket(.*)$ ws://@BIND@:8072/websocket$1 [P,L]
+    ProxyPass /websocket http://@BIND@:8072/websocket connectiontimeout=10 disablereuse=On
+    ProxyPass /          http://@BIND@:8069/          connectiontimeout=10 disablereuse=On
+
+    # A client that stalls on its headers or stops sending a body is dropped
+    # (slowloris).
+    <IfModule reqtimeout_module>
+        RequestReadTimeout header=15-30,MinRate=500 body=60,MinRate=500
+    </IfModule>
+
+    ErrorLog  ${APACHE_LOG_DIR}/@D@.error.log
+    CustomLog ${APACHE_LOG_DIR}/@D@.access.log @P@_timing
+
+    # gzip for text. Odoo compresses nothing itself.
+    AddOutputFilterByType DEFLATE text/html text/plain text/css text/xml text/javascript application/javascript application/json application/xml image/svg+xml
+    DeflateCompressionLevel 5
+
+    # ── RPC endpoints ─────────────────────────
+    # Password login with no login page and no CSRF token: the favourite
+    # target of credential stuffing. The Odoo web client never uses them.
+    # Opened per address from manage.sh on the Odoo server (Web access, RPC
+    # endpoints), which rewrites this file.
+    # One leading path segment is allowed for, here and in the two blocks
+    # after this one: with the portal or website app, which every ePHEM
+    # database has, Odoo answers the same pages under a language code
+    # (/en/xmlrpc/2/common, /en/web/database/backup).
+@RPC@
+
+    # ── Database manager: closed ──────────────
+    # Create, drop, back up (the whole database with its files) and restore,
+    # guarded only by the master password. From the internet it has no use:
+    # manage.sh on the Odoo server does all of this (Databases and backups).
+    <LocationMatch "^/+([^/]+/+)?web/database/">
+        Require all denied
+    </LocationMatch>
+
+    # Lists installed apps and versions when the website app is installed.
+    <LocationMatch "^/+([^/]+/+)?website/info$">
+        Require all denied
+    </LocationMatch>
+</VirtualHost>
+APACHEEOF
 }
 
 nginx_state() {

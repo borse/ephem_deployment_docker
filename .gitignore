@@ -26,7 +26,7 @@ odoo.conf
 # NGINX HTTP-only backup (created by ssl-setup.sh)
 nginx/active.conf
 nginx/active.conf.bak
-# proxy mode: the config written for the nginx on the proxy machine (addresses)
+# proxy mode: the configs written for the proxy machine, nginx and Apache (addresses)
 nginx/proxy/
 # database on another server: its certificate authority file, put there by setup.sh
 /db-client/

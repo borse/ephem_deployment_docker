@@ -892,7 +892,7 @@ if [ "$MODE" = "server" ]; then
     esac
     echo -e "  ${BOLD}1)${NC} Reverse proxy (nginx) on this server  — production: your domain and HTTPS (Let's Encrypt), on ports 80/443$NOW_NGINX"
     echo -e "  ${BOLD}2)${NC} Reverse proxy on another machine (nginx, Apache, etc.)  — production: that machine holds the domain and HTTPS, this server runs Odoo only$NOW_PROXY"
-    echo "     Setup writes the config for an nginx there. Another proxy needs the same rules written by hand."
+    echo "     Setup writes the config for that machine, for nginx and for Apache. Another proxy needs the same rules by hand."
     echo -e "  ${BOLD}3)${NC} No reverse proxy, Odoo on a port  — training or temporary: http://SERVER_IP:PORT (8069 by default), no domain, no HTTPS$NOW_DIRECT"
     echo "     Not recommended for real production. Not for a server behind another machine's proxy either: that is 2."
     echo ""
@@ -984,7 +984,8 @@ if [ "$MODE" = "server" ]; then
         #                    set in .env later, followed by proxy-firewall.sh
         #                    apply. No firewall until then.
         #   PROXY_DOMAIN     the domain the proxy serves, for the config it
-        #                    needs (nginx/proxy/PROXY_DOMAIN.conf).
+        #                    needs (nginx/proxy/PROXY_DOMAIN.conf for nginx,
+        #                    PROXY_DOMAIN.apache.conf for Apache).
         echo ""
         echo "  The other machine's reverse proxy keeps the domain and the certificate"
         echo "  and passes requests to Odoo here. Odoo then runs with workers and trusts"
@@ -2764,12 +2765,16 @@ if [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = nginx ] && [ -f nginx/active.c
         echo -e "${YELLOW}!${NC} nginx kept its previous config. Retry from: bash manage.sh, Web access (w), then p (any change re-renders it)."
     fi
 fi
-# proxy mode: the same settings, written for the nginx on the proxy machine.
+# proxy mode: the same settings, written for the proxy machine, once for
+# nginx and once for Apache.
 PROXY_CONF_FILE=""
+PROXY_CONF_FILE_APACHE=""
 if [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = proxy ]; then
     if nginx_lib render_proxy_conf; then
         PROXY_CONF_FILE="$(nginx_lib proxy_conf_path "$PROXY_DOMAIN")"
-        echo -e "${GREEN}✓${NC} Config for the proxy machine written: $PROXY_CONF_FILE"
+        PROXY_CONF_FILE_APACHE="$(nginx_lib proxy_conf_path_apache "$PROXY_DOMAIN")"
+        echo -e "${GREEN}✓${NC} Config for the proxy machine written, for nginx: $PROXY_CONF_FILE"
+        echo -e "${GREEN}✓${NC} and for Apache: $PROXY_CONF_FILE_APACHE"
     else
         echo -e "${YELLOW}!${NC} The config for the proxy machine was not written (see above)."
     fi
@@ -3037,13 +3042,15 @@ else
         echo "Your site is served by the reverse proxy on the proxy machine ($PROXY_FROM):"
         echo "  https://$PROXY_DOMAIN"
         echo ""
-        echo "  An nginx there needs the config this setup wrote. Copy it there; the first"
-        echo "  lines of the file say how to install it:"
-        echo "    ${PROXY_CONF_FILE:-nginx/proxy/$PROXY_DOMAIN.conf (not written, see above)}"
-        echo "  It changes when the upload limit or the RPC endpoints change in"
-        echo "  bash manage.sh: copy it again then."
-        echo "  Another proxy (Apache, HAProxy…): no config is written for it. That file"
-        echo "  is the list of what it must do, and README → Mode 1 says it in words."
+        echo "  That proxy needs the config this setup wrote. Copy the one for what it"
+        echo "  runs; the first lines of each file say how to install it and which two"
+        echo "  ports of this server it must reach:"
+        echo "    nginx:   ${PROXY_CONF_FILE:-nginx/proxy/$PROXY_DOMAIN.conf (not written, see above)}"
+        echo "    Apache:  ${PROXY_CONF_FILE_APACHE:-nginx/proxy/$PROXY_DOMAIN.apache.conf (not written, see above)}"
+        echo "  Both change when the upload limit or the RPC endpoints change in"
+        echo "  bash manage.sh: copy the file again then."
+        echo "  Another proxy (HAProxy, a cloud load balancer…): no config is written for"
+        echo "  it. README → Mode 1 lists what it must do."
         echo ""
         if [ -n "$PROXY_FROM" ]; then
             echo "  Odoo answers $PROXY_BIND_HOST:8069 (web) and :8072 (live updates) for $PROXY_FROM"
