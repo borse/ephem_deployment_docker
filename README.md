@@ -200,7 +200,7 @@ After choosing **1**, setup asks how people will reach ePHEM:
 | Choice | Address | What runs |
 |---|---|---|
 | **1) Reverse proxy (nginx) on this server** | `https://your.domain` or `http://SERVER_IP` | Production. nginx in front of Odoo, on ports 80/443: domains, HTTPS, RPC blocking |
-| **2) Reverse proxy on another machine (nginx, Apache, etc.)** | `https://your.domain`, served by that machine | Production. Odoo only, with workers; the other machine's proxy holds the domain and HTTPS. Setup writes the config for it, for nginx and for Apache |
+| **2) Reverse proxy on another machine (nginx, Apache, etc.)** | `https://your.domain`, served by that machine | Production. Odoo only, with workers; the other machine's proxy holds the domain and HTTPS. Setup gives you a ready config file for nginx or Apache to copy to that machine; for another proxy, use it as an example |
 | **3) No reverse proxy, Odoo on a port** | `http://SERVER_IP:8069`, or the port you choose | Training or temporary. Odoo only: no nginx, no domain, no HTTPS. Not recommended for real production |
 
 > The numbers changed in December 2026: direct access was 1, nginx 2 and the
