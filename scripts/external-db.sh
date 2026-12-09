@@ -81,10 +81,22 @@ It connects to:                 ${host:-(the name in your certificate)}, port $p
    in the same site: every page makes hundreds of queries.
 
 2. TLS on (ssl = on), TLS 1.2 or later. The server certificate must name
-   what ePHEM connects to: ${host:-that name}. Send us the certificate
-   authority file that signed it (a public .crt or .pem file; for a self
-   signed certificate, the certificate itself). ePHEM checks the
-   certificate at every connection and refuses any other server.
+   what ePHEM connects to: ${host:-that name}. ePHEM checks the
+   certificate at every connection and refuses any other server. For
+   that it needs one public file from you, as a file (not as text copied
+   from a screen):
+
+     a. Your organisation has a certificate authority, or this is a
+        managed database of a cloud provider: the root certificate of
+        that authority. This is the preferred way: when you renew the
+        server certificate, nothing changes on the ePHEM server.
+     b. No authority: a self signed certificate is fine and protects the
+        connection just as well. Then send that certificate itself, and
+        send the new one whenever you replace it.
+
+   PEM text (-----BEGIN CERTIFICATE-----); intermediate certificates go
+   in the same file. ePHEM logs in with the role and password of point 3:
+   it cannot present a certificate of its own (client certificates).
    (ePHEM can be set to connect without that file, and on a closed network
    without TLS. Both are weaker: nothing then tells your server from a
    machine that poses as it. The certificate is the recommended way.)

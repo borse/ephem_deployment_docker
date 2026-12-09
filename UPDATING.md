@@ -55,6 +55,14 @@ What it delivers:
    and used to ask for a second full run afterwards. Now it is
    `bash scripts/clone-addons.sh`: it downloads the modules and restarts
    Odoo, and asks no questions. A second `bash setup.sh` still works too.
+10. **The certificate file of the database server is read when you give
+   its path.** Setup used to accept any file with the words BEGIN
+   CERTIFICATE in it and find out at the very end that it was damaged (text
+   copied from a screen, with spaces in front of the lines). It now takes
+   those spaces out, and refuses a file that still holds no readable
+   certificate, at the question. README says where the file should come
+   from: the organisation's own authority or the cloud provider's first,
+   else a self signed certificate.
 
 Full description: README → Where the database is. For its administrator:
 HARDENING.md, section 5d.

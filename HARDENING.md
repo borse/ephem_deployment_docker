@@ -260,8 +260,11 @@ server's address filled in):
   the check warns when the address is a public one.
 - `ssl = on`, TLS 1.2 or later, a certificate that names what ePHEM
   connects to. Its private key never leaves that server; ePHEM needs only
-  the public authority file. A self signed certificate is fine (README has
-  the one command).
+  the public authority file: the root certificate of your organisation's
+  authority or of your cloud provider where there is one (a renewed
+  certificate then changes nothing on the ePHEM server), else a self signed
+  certificate, which protects the connection just as well (README has the
+  one command). ePHEM cannot present a client certificate.
 - One line in `pg_hba.conf` for the role, and no wider one:
   `hostssl  all  ROLE  EPHEM_SERVER_ADDRESS/32  scram-sha-256`.
   `hostssl` refuses a connection without TLS on the server's side as well.

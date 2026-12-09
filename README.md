@@ -337,8 +337,32 @@ Take **1** whenever you can. The file it needs is the **certificate
 authority file** that signed the server's certificate, a public `.crt` or
 `.pem` file its administrator gives you; setup copies it to
 `db-client/ca.crt`. It does not have to be bought and needs no domain name.
-A self signed certificate made on the database server in one command is
-enough, and then that certificate itself is the file to give to setup:
+
+**Where that file comes from.** ePHEM does not mind who signed the database
+server's certificate: it needs the public file of whoever did. In order of
+preference:
+
+1. **The organisation's own certificate authority, or the cloud provider's**
+   for a managed database (offered there as a download). Give setup the
+   root certificate of that authority. When the server certificate is
+   renewed, nothing changes on the ePHEM server as long as the same
+   authority signs it.
+2. **A self signed certificate**, where there is no authority. It protects
+   the connection just as well: what protects it is that ePHEM checks the
+   certificate, not who signed it. That certificate itself is then the file
+   to give to setup, and a replaced certificate means running setup again
+   with the new file.
+
+Either way the file is PEM text (it starts with
+`-----BEGIN CERTIFICATE-----`); intermediate certificates go in the same
+file, one after the other. Take it from the database administrator as a
+file (`scp`, a download), not as text copied from a screen: one changed
+character and it is no certificate any more. Setup reads the file when you
+give its path and refuses a damaged one there. ePHEM logs in with a role
+and a password; it cannot present a certificate of its own (client
+certificates), so a server that demands one cannot be used.
+
+A self signed certificate is made on the database server in one command:
 
 ```bash
 # on the database server; server.key stays there, server.crt is public

@@ -868,6 +868,20 @@ DB_OLD_HOST=""; DB_OLD_HOST_IP=""; DB_OLD_PORT=""; DB_OLD_ROLE=""; DB_OLD_PASSWO
 #     stay in .env for the next run, where they change nothing
 #   already on another server: the settings it works with are put back
 # odoo.conf needs nothing: its db_sslmode line changes only after the check.
+# Can FILE be read as certificates, the way the check and Odoo will read it?
+# Asked at the question, so that a damaged file is refused there and not at
+# the end of the run. 0 as well when this machine has neither python3 nor
+# openssl to test with: the check further down then says it.
+ca_file_usable() {  # ca_file_usable FILE
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import ssl, sys; ssl.create_default_context(cafile=sys.argv[1])' "$1" >/dev/null 2>&1
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl x509 -in "$1" -noout >/dev/null 2>&1
+    else
+        return 0
+    fi
+}
+
 db_switch_undo() {
     [ "$DB_PENDING" = true ] || return 0
     DB_PENDING=false
@@ -1314,7 +1328,21 @@ if [ "$MODE" = "server" ]; then
                     continue
                 fi
                 mkdir -p "$DB_CLIENT_DIR"
-                if ! [ "$ANSWER" -ef "$DB_CA_FILE" ]; then cat "$ANSWER" > "$DB_CA_FILE.new"; fi
+                # Copied without the spaces a paste puts around the lines (text
+                # taken from a screen or a chat comes indented, and is then no
+                # certificate any more), then read as the check will read it.
+                CA_CANDIDATE="$DB_CA_FILE"
+                if ! [ "$ANSWER" -ef "$DB_CA_FILE" ]; then
+                    CA_CANDIDATE="$DB_CA_FILE.new"
+                    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$ANSWER" > "$CA_CANDIDATE"
+                fi
+                if ! ca_file_usable "$CA_CANDIDATE"; then
+                    if [ "$CA_CANDIDATE" = "$DB_CA_FILE.new" ]; then rm -f "$CA_CANDIDATE"; fi
+                    echo -e "${RED}✗${NC} '$ANSWER' is damaged: it says BEGIN CERTIFICATE, but there is no readable certificate in it."
+                    echo "   This happens when the text was copied by hand: a line cut, joined or changed."
+                    echo "   Get the file itself from the database administrator (scp, a download), then give its path."
+                    continue
+                fi
                 break
             done
             # The container user reads it; nothing in it is secret.
@@ -2653,9 +2681,9 @@ if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ]; then
             echo "   Then run setup again. The check alone, on the settings in use:"
             echo "   bash scripts/external-db.sh check"
         else
-            echo -e "${RED}✗${NC} Odoo was not started on the other server: that server is not ready for it."
-            echo "   What it needs, as a page for its administrator:  bash scripts/external-db.sh request"
-            echo "   Then run setup again and choose the other server again (Enter keeps the rest)."
+            echo -e "${RED}✗${NC} Odoo was not started: the database server is not ready for it (see the ✗ lines above)."
+            echo "   What that server needs, as a page for its administrator:  bash scripts/external-db.sh request"
+            echo "   Then run setup again and choose \"On another server\" again (Enter keeps the rest)."
             if [ -n "$(docker ps -aq --filter name='^ephem-db$')" ]; then
                 echo "   Until then nothing has changed here: ePHEM keeps running on its own database."
             fi

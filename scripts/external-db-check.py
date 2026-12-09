@@ -89,7 +89,7 @@ def refuse(text, *more):
 def finish():
     print("")
     if refused:
-        print("  %s✗ Refused: %d point(s) above.%s Odoo must not run on this database server until they are fixed."
+        print("  %s✗ Refused: %d point(s) above.%s Odoo must not use this database server until they are fixed."
               % (RED, refused, NC))
         sys.exit(10)
     if warned:
