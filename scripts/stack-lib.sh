@@ -1413,7 +1413,7 @@ db_move_drop() {  # db_move_drop ROLE NAME...
 # and when one copy fails, the copies this call made are dropped again.
 DB_MOVED=()
 db_move_to_other() {  # db_move_to_other LOCAL_ROLE OTHER_ROLE NAME...
-    local from_role="$1" to_role="$2" name there size log rc errs src dst clash=0
+    local from_role="$1" to_role="$2" name there size log rc errs src dst out clash=0
     local -a made=()
     shift 2
     DB_MOVED=()
@@ -1445,9 +1445,12 @@ db_move_to_other() {  # db_move_to_other LOCAL_ROLE OTHER_ROLE NAME...
         size=$(db_local psql -U "$from_role" -d postgres -X -t -A -q -c \
                "SELECT pg_size_pretty(pg_database_size('$name'))" </dev/null 2>/dev/null | tr -d '\r') || size=""
         echo -e "  ${CYAN}→${NC} $name${size:+ ($size)}: copying, this can take a while"
-        if ! db_other psql -U "$to_role" -d postgres -X -q -c \
-             "CREATE DATABASE \"$name\" WITH TEMPLATE template0 ENCODING 'UTF8';" </dev/null; then
+        # Its output is kept back: on a terminal, compose adds its own progress
+        # lines to it. Shown only when the database could not be created.
+        if ! out=$(db_other psql -U "$to_role" -d postgres -X -q -c \
+             "CREATE DATABASE \"$name\" WITH TEMPLATE template0 ENCODING 'UTF8';" </dev/null 2>&1); then
             echo -e "  ${RED}✗${NC} $name: could not be created on the other server."
+            printf '%s\n' "$out" | grep -E 'ERROR|FATAL|error:' | head -3 | sed 's/^/     /' || true
             [ "${#made[@]}" -gt 0 ] && db_move_drop "$to_role" "${made[@]}"
             return 1
         fi

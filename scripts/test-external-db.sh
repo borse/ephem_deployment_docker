@@ -54,7 +54,7 @@ PW=test_only_0123456789abcdef
 
 T="$(mktemp -d)"
 cleanup() {
-    docker rm -f "$PG" "$PLAIN" "$BOUNCER" "$SELF" "$CHAIN" >/dev/null 2>&1
+    docker rm -f -v "$PG" "$PLAIN" "$BOUNCER" "$SELF" "$CHAIN" >/dev/null 2>&1
     docker network rm "$NET" >/dev/null 2>&1
     rm -rf "$T"
 }
@@ -382,7 +382,7 @@ expect "pg_hba.conf lets the role into one database only (no postgres): refused"
 hba all
 
 bouncer() {  # bouncer POOL_MODE
-    docker rm -f "$BOUNCER" >/dev/null 2>&1
+    docker rm -f -v "$BOUNCER" >/dev/null 2>&1
     sed "s/POOLMODE/$1/" "$T/bouncer/pgbouncer.ini" > "$T/bouncer/run.ini"; chmod a+r "$T/bouncer/run.ini"
     docker run -d --name "$BOUNCER" --network "$NET" --ip "$BOUNCER_IP" -v "$T/bouncer:/etc/pgb:ro" \
         --entrypoint pgbouncer edoburu/pgbouncer:latest /etc/pgb/run.ini >/dev/null

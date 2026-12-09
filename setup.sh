@@ -883,6 +883,20 @@ ca_file_usable() {  # ca_file_usable FILE
     fi
 }
 
+DB_NOTE_LOCAL="; The database is in this server's own container: no db_sslmode line."
+# odoo.conf is written for the other server before that server is checked.
+# When the change is undone, its note must not go on saying that the database
+# is there.
+odoo_conf_db_note_local() {
+    local content
+    [ -f odoo.conf ] || return 0
+    content=$(awk -v note="$DB_NOTE_LOCAL" '
+        /^; The database is on another server \(SERVER_DATABASE=external in \.env\)\. The$/ { skip = 1; print note; next }
+        skip && /^;/ { next }
+        { skip = 0; print }' odoo.conf 2>/dev/null) || return 0
+    if [ -n "$content" ]; then printf '%s\n' "$content" > odoo.conf; fi
+}
+
 db_switch_undo() {
     [ "$DB_PENDING" = true ] || return 0
     DB_PENDING=false
@@ -903,6 +917,7 @@ db_switch_undo() {
         if [ "$DB_OVERRIDE_WRITTEN" = true ]; then
             server_override_write "$SERVER_ACCESS" local >/dev/null 2>&1 || true
         fi
+        odoo_conf_db_note_local || true
     fi
 }
 trap db_switch_undo EXIT
@@ -2440,7 +2455,7 @@ db_password ="
         # added only once that database has passed the check, just before Odoo
         # is recreated: Odoo keeps running on its own container until then, and
         # with the line it could not log in to it after a restart.
-        DB_TLS_LINES="; The database is in this server's own container: no db_sslmode line."
+        DB_TLS_LINES="$DB_NOTE_LOCAL"
         if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ] && [ "$DB_WAS_EXTERNAL" != true ]; then
             DB_TLS_LINES="; The database is on another server (SERVER_DATABASE=external in .env). The
 ; db_sslmode line is the last one of this file: setup adds it once that
