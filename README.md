@@ -435,21 +435,32 @@ still matter exactly as much. Backups of the whole PostgreSQL server
 (point in time recovery) belong to whoever runs it. The status screen shows
 the database server and whether it answers.
 
-**Moving a server that already has databases.** Choosing the other place
-moves nothing: the databases stay where they are, untouched and switched
-off, and ePHEM would start on the other side with none. Setup says so, lists
-them with their newest snapshot, and goes on only when you type the word it
-asks for.
+**Moving a server that already has databases.** Run `bash setup.sh`,
+choose **1**, then "On another server" for the database. Setup lists the
+databases this server keeps in its own container and asks what should happen
+to them:
 
-1. Take a snapshot of each database: `bash manage.sh`, Databases (**d**),
-   open the database, then **s**.
-2. Run `bash setup.sh`, choose **1**, then the other place for the database.
-3. Restore each snapshot: Databases (**d**), then **r**. It is loaded into
-   the new place; the files stay on this server.
+1. **Move them** (recommended). Once the other server has passed its check,
+   setup stops Odoo, copies each database over, compares each copy with its
+   original (the same tables, the same number of rows), and starts Odoo on
+   the copies. The site is offline for the time of the copy. If a name is
+   already taken on the other server, or a copy fails, nothing changes: the
+   copies of that run are taken away again and ePHEM runs on as before.
+2. **Leave them here.** ePHEM starts on the other server with no database,
+   and setup goes on only when you type the word it asks for. One can still
+   be moved by hand later: a snapshot of it before the change (`bash
+   manage.sh`, Databases (**d**), open it, then **s**), restored after
+   (Databases (**d**), then **r**).
 
-Going back is the same three steps with the first answer again. Nothing is
-deleted either way: the container's volume (`postgres-data`) and the
-databases on the other server stay until you remove them yourself.
+Either way the originals stay in this server's volume (`postgres-data`),
+switched off and untouched, and the files (the filestore) stay on this
+server. Nothing is deleted: the volume and the databases on the other server
+stay until you remove them yourself.
+
+Going back to this server's own container is `bash setup.sh` and "On this
+server". Setup moves nothing in that direction: the container comes back
+with the databases as they were on the day of the move, and what was written
+on the other server since then comes over by snapshot and restore, as in 2.
 
 **Preparing the other server** is its administrator's work
 (`bash scripts/external-db.sh request` prints what to ask for). On a
@@ -1114,6 +1125,8 @@ When this repo itself has changes (new scripts, config improvements):
 git pull
 bash setup.sh
 ```
+
+The menu says when there is something to pull: `bash manage.sh` looks at this folder's origin at most once a day, in the background, and shows one line on its first screen when a newer version of these scripts is out (`EPHEM_UPDATE_CHECK=0` in `.env` turns the look off; nothing is ever pulled by itself).
 
 Some updates need a step or two more on an existing server. Those are written up, newest first, in [UPDATING.md](UPDATING.md); the newest is the opt in local basemap (September 2026), and the one before it the move to the `addons/ePHEM-core/` layout.
 

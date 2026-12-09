@@ -856,6 +856,7 @@ DB_PASSWORD_CHOICE=""        # its password there, typed here; empty keeps DB_PA
 DB_SSLMODE_CHOICE=verify-full  # how the connection is protected (DB_SSLMODE in .env)
 DB_SSLMODE_WAS=verify-full   # what it was before this run (already on another server)
 DB_PENDING=false             # true from the moment the answers are saved until that server passed its check
+DB_MOVE=false                # this server's own databases are copied to the other server in this run
 DB_OVERRIDE_WRITTEN=false    # the override file was rewritten by this run
 DB_OLD_HOST=""; DB_OLD_HOST_IP=""; DB_OLD_PORT=""; DB_OLD_ROLE=""; DB_OLD_PASSWORD=""; DB_OLD_SSLMODE=""
 # A run that moves the database to another server, or changes how that server
@@ -1446,11 +1447,12 @@ echo "────────────────────────�
 ensure_docker_ready
 
 # ── Server: the database changes place ────────
-# Asked before anything is written. Choosing another place moves nothing: the
-# databases stay where they are, untouched, and ePHEM would start on the other
-# side with none. Said, with the way to move them, and gone through only on a
-# typed word. Nothing is deleted either way, and the same question brings the
-# old place back.
+# Asked before anything is written. Going to another server, setup offers to
+# move the databases of this server's container there (done further down, once
+# that server has passed its check), or to leave them, which is gone through
+# only on a typed word: ePHEM would start on the other side with none. Coming
+# back from another server moves nothing. Nothing is deleted either way, and
+# the same question brings the old place back.
 if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ] && [ "$DB_WAS_EXTERNAL" != true ] \
    && docker volume inspect "$(compose_project)_postgres-data" >/dev/null 2>&1; then
     LOCAL_ROLE=$(db_role)
@@ -1479,21 +1481,39 @@ if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ] && [ "$DB_WAS_EXT
             done <<< "$LOCAL_DBS"
         fi
         echo ""
-        echo "   Choosing another server does not move them. They stay here, switched off"
-        echo "   and untouched, and ePHEM starts on $DB_HOST_CHOICE with no database."
-        echo "   To move them:"
-        echo "     1. stop here, and take a snapshot of each: bash manage.sh, Databases (d),"
-        echo "        open the database, then s"
-        echo "     2. run setup again and go on past this point"
-        echo "     3. restore each snapshot: bash manage.sh, Databases (d), then r. It is"
-        echo "        loaded into the other server; the files stay on this one."
-        echo "   Going back: run setup again and choose \"On this server\"."
-        echo ""
-        read -p "  Type the word  switch  to go on (anything else stops here, nothing changed): " SWITCH_WORD
-        if [ "$SWITCH_WORD" != switch ]; then
-            echo "  Stopped. Nothing was changed: the database stays on this server."
-            exit 1
+        MOVE_CHOICE=2
+        if [ "$LOCAL_DBS" != "?" ]; then
+            echo "   What should happen to them?"
+            echo ""
+            echo -e "   ${BOLD}1)${NC} Move them to $DB_HOST_CHOICE ${GREEN}(recommended)${NC}"
+            echo "      Once that server has passed its check, setup stops Odoo, copies each"
+            echo "      database over, compares the copy with the original, and starts Odoo"
+            echo "      on the copies. The originals stay here, switched off and untouched,"
+            echo "      and the files (attachments) stay on this server, as always."
+            echo "      If a copy fails, nothing changes: ePHEM runs on as it does now."
+            echo -e "   ${BOLD}2)${NC} Leave them here"
+            echo "      ePHEM starts on $DB_HOST_CHOICE with no database."
+            echo ""
+            echo "   Going back, either way: run setup again and choose \"On this server\"."
+            echo ""
+            read -p "  Choose [1-2] (anything else stops here, nothing changed): " MOVE_CHOICE
         fi
+        case "$MOVE_CHOICE" in
+            1)  DB_MOVE=true ;;
+            2)  echo "   They stay here, switched off and untouched, and ePHEM starts on"
+                echo "   $DB_HOST_CHOICE with no database. To move one later by hand: a snapshot of"
+                echo "   it here first (bash manage.sh, Databases (d), open it, then s), restored"
+                echo "   after the change (Databases (d), then r)."
+                echo "   Going back: run setup again and choose \"On this server\"."
+                echo ""
+                read -p "  Type the word  switch  to go on (anything else stops here, nothing changed): " SWITCH_WORD
+                if [ "$SWITCH_WORD" != switch ]; then
+                    echo "  Stopped. Nothing was changed: the database stays on this server."
+                    exit 1
+                fi ;;
+            *)  echo "  Stopped. Nothing was changed: the database stays on this server."
+                exit 1 ;;
+        esac
     fi
 elif [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = local ] && [ "$DB_WAS_EXTERNAL" = true ]; then
     echo ""
@@ -2691,6 +2711,36 @@ if [ "$MODE" = "server" ] && [ "$SERVER_DATABASE" = external ]; then
         exit 1
     fi
     echo ""
+    # The databases of this server's own container, when the answer further
+    # up was to move them: copied now, with the other server known to be fit
+    # and before anything is final. Odoo is stopped meanwhile, so that nothing
+    # is written to an original after it was copied. A copy that fails leaves
+    # both servers as they were, and Odoo back on its own database.
+    if [ "$DB_MOVE" = true ]; then
+        echo "Moving the databases to $DB_HOST_CHOICE (Odoo is stopped meanwhile)…"
+        ODOO_WAS_UP=false
+        if [ -n "$(docker ps -q --filter name='^ephem-app$')" ]; then
+            ODOO_WAS_UP=true
+            docker stop ephem-app >/dev/null 2>&1 || true
+        fi
+        docker compose -f docker-compose.yml up -d db >/dev/null 2>&1 || true
+        for i in $(seq 1 30); do
+            docker compose -f docker-compose.yml exec -T db pg_isready -U "$LOCAL_ROLE" -q </dev/null 2>/dev/null && break
+            sleep 2
+        done
+        mapfile -t DB_MOVE_NAMES <<< "$LOCAL_DBS"
+        if ! db_move_to_other "$LOCAL_ROLE" "$DB_ROLE_CHOICE" "${DB_MOVE_NAMES[@]}"; then
+            echo ""
+            db_switch_undo
+            if [ "$ODOO_WAS_UP" = true ]; then docker start ephem-app >/dev/null 2>&1 || true; fi
+            echo -e "${RED}✗${NC} The databases were not moved, and nothing was changed: ePHEM runs on its"
+            echo "   own database, as before. Fix what the lines above say, then run setup again."
+            exit 1
+        fi
+        echo -e "${GREEN}✓${NC} ${#DB_MOVED[@]} database(s) moved to $DB_HOST_CHOICE. The originals stay in this server's"
+        echo "   volume (postgres-data), switched off, as they are at this moment."
+        echo ""
+    fi
     # Passed. From here the change is real: an authority file typed in this
     # run takes its place, Odoo's own connections are protected as chosen,
     # and this server's database container goes (its volume, with whatever

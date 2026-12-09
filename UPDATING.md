@@ -63,6 +63,20 @@ What it delivers:
    certificate, at the question. README says where the file should come
    from: the organisation's own authority or the cloud provider's first,
    else a self signed certificate.
+11. **Setup moves the databases itself.** A server that already has
+   databases and goes to another database server used to need three steps
+   by hand (a snapshot of each, the change, a restore of each). Setup now
+   offers to move them: it copies each one over once the other server has
+   passed its check, with Odoo stopped meanwhile, compares each copy with
+   its original and starts Odoo on the copies. The originals stay in this
+   server's volume. A copy that fails leaves both servers as they were.
+12. **The menu says when these scripts have a newer version.** Until now a
+   server learned of an update only when somebody told its administrator.
+   `bash manage.sh` now looks at this folder's origin at most once a day, in
+   the background, and shows one line when there is something to pull, with
+   what the new release is about. It pulls nothing by itself, and
+   `EPHEM_UPDATE_CHECK=0` in `.env` turns the look off. This starts with the
+   release after this one: the menu a server has today cannot tell it.
 
 Full description: README → Where the database is. For its administrator:
 HARDENING.md, section 5d.
@@ -80,14 +94,15 @@ Nothing else, unless you want the database elsewhere. Then:
 bash scripts/external-db.sh request   # the page to send to that server's administrator:
                                       # what ePHEM needs there (HARDENING.md, section 5d)
 # once that server is ready and you hold its certificate authority file:
-bash manage.sh        # d (Databases), open each database, s: a snapshot of each
-bash setup.sh         # 1 (Server deploy), keep the way in, then 2 for the database
-bash manage.sh        # d, then r: restore each snapshot; it lands on the other server
+bash setup.sh         # 1 (Server deploy), keep the way in, then 2 for the database,
+                      # then 1: move the databases of this server there
 ```
 
-Setup lists the databases that would be left behind and goes on only when
-you type the word it asks for. It needs Docker Compose 2.24 or later and
-says so otherwise.
+Plan it for a quiet hour: the site is offline while the databases are
+copied, and how long that takes depends on their size. Setup needs Docker
+Compose 2.24 or later and says so otherwise. A full backup first
+(`bash scripts/backup.sh`) costs nothing, although the originals stay in
+this server's volume whatever happens.
 
 ## Verify afterwards
 
@@ -113,9 +128,11 @@ one: it must appear in the other without a reload.
 bash setup.sh         # 1, then "On this server" for the database
 ```
 
-The database container comes back with what it held (its volume,
-`postgres-data`, is never deleted), and the databases on the other server
-stay there. To go back to the scripts of before: `git checkout <previous
+The database container comes back with what it held on the day of the move
+(its volume, `postgres-data`, is never deleted), and the databases on the
+other server stay there. What was written on the other server since the
+move does not come back by itself: a snapshot of each database before going
+back (`bash manage.sh`, d, open it, s), restored after (d, then r). To go back to the scripts of before: `git checkout <previous
 commit>`, on a server whose database is in its own container.
 
 # Updating an Existing Server (November 2026: app image 1.0.6)

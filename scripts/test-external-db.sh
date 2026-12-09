@@ -2,7 +2,7 @@
 # ──────────────────────────────────────────────
 # ePHEM: database on another server, checks (developer machine, not the server)
 #
-# Three parts, all in throwaway containers on a network of their own
+# Four parts, all in throwaway containers on a network of their own
 # (10.78.0.0/24); nothing of a running stack is touched.
 #
 #  1. The override file. server_override_write for the six combinations of
@@ -25,9 +25,17 @@
 #     roles, a restore log is counted without its two kinds of harmless line
 #     (a newer pg_dump's transaction_timeout, a dump made under another role).
 #
+#  4. The move (db_move_to_other, stack-lib.sh): the databases of a server's
+#     own container copied to the other server the way setup does it, between
+#     two real PostgreSQL servers. A real Odoo database made by the app image
+#     and a small one arrive whole (modules, extensions, a sequence, an index,
+#     a view) and belong to ePHEM's role there; a name already taken there
+#     stops the move before anything is copied; a copy the other server
+#     refuses takes the copies of that run away again.
+#
 # Needs: docker, openssl, python3; images borrs/ephem (the app image),
 # postgres:16-alpine and edoburu/pgbouncer (pulled if missing).
-# Usage: bash scripts/test-external-db.sh          (about a minute)
+# Usage: bash scripts/test-external-db.sh          (about two minutes)
 #        EPHEM_TEST_IMAGE=borrs/ephem:1.0.6 bash scripts/test-external-db.sh
 # ──────────────────────────────────────────────
 set -uo pipefail
@@ -409,6 +417,73 @@ printf 'ERROR:  role "odoo" does not exist\nERROR:  role "odoo" does not exist\n
 [ "$(restore_error_count "$T/restore.log")" = 0 ] && [ "$(restore_foreign_roles "$T/restore.log")" = "odoo, old" ] \
     && ok "a dump made under another role name: no error counted, the old names reported" \
     || bad "another role name: $(restore_error_count "$T/restore.log") error(s), roles '$(restore_foreign_roles "$T/restore.log")'"
+
+# ── 4. The move ───────────────────────────────
+# db_move_to_other (stack-lib.sh), the way setup calls it, between two real
+# servers: $PLAIN stands in for this server's own container, $PG for the
+# other server (TLS, certificate checked, a role that is no administrator).
+# Only the two ends are replaced here: how each server is reached.
+echo; echo "Moving the databases of this server's container to the other server"
+db_local() { docker exec -i "$PLAIN" "$@"; }
+db_other() {
+    docker run --rm -i --network "$NET" --add-host "$NAME:$PG_IP" \
+        -e PGHOST="$NAME" -e PGPORT=5432 -e PGUSER=ephem_app -e PGPASSWORD="$PW" \
+        -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/etc/ephem-db-client/ca.crt -e LC_ALL=C.UTF-8 \
+        -v "$T/client:/etc/ephem-db-client:ro" --entrypoint "$1" "$IMAGE" "${@:2}"
+}
+here()  { docker exec "$PLAIN" psql -U "${2:-ephem_app}" -d "${3:-postgres}" -qAtc "$1" 2>&1; }
+there() { docker exec "$PG" psql -U postgres -d "${2:-postgres}" -qAtc "$1" 2>&1; }
+on_other() { there "SELECT string_agg(datname, ' ' ORDER BY datname) FROM pg_database WHERE datname LIKE 'move_%'"; }
+
+# A real Odoo database, made by the app image the way the menu makes one.
+docker run --rm --network "$NET" -e HOST="$PLAIN_IP" -e PORT=5432 -e USER=ephem_app -e PASSWORD="$PW" \
+    "$IMAGE" odoo -d move_odoo -i base --without-demo=all --stop-after-init >"$T/odoo-create.log" 2>&1
+[ "$(here "SELECT count(*) FROM ir_module_module WHERE state = 'installed'" ephem_app move_odoo)" -gt 0 ] 2>/dev/null \
+    || { bad "could not make an Odoo database to move"; tail -5 "$T/odoo-create.log" | sed 's/^/       /'; }
+# A small one with what a dump must carry: extensions, a sequence, an index
+# on an extension's operator class, a view.
+small() {  # small NAME
+    here "CREATE DATABASE $1 OWNER ephem_app" postgres >/dev/null
+    here "CREATE EXTENSION pg_trgm; CREATE EXTENSION unaccent" postgres "$1" >/dev/null
+    here "CREATE TABLE place (id serial PRIMARY KEY, name text);
+          INSERT INTO place (name) SELECT 'Place ' || n FROM generate_series(1, 500) n;
+          CREATE INDEX place_name_trgm ON place USING gin (name gin_trgm_ops);
+          CREATE VIEW place_plain AS SELECT id, unaccent(name) AS name FROM place" ephem_app "$1" >/dev/null
+}
+small move_small; small move_first; small move_refused
+# One the other server will refuse: an extension only an administrator may add.
+here "CREATE EXTENSION pg_stat_statements" postgres move_refused >/dev/null
+
+OUT="$(db_move_to_other ephem_app ephem_app move_odoo move_small 2>&1)"; RC=$?
+expect "an Odoo database and a small one: moved" 0 "move_odoo: copied, and the same on both sides" "move_small: copied, and the same on both sides (1 tables, 500 rows)"
+[ "$(on_other)" = "move_odoo move_small" ] && [ "$(there "SELECT string_agg(DISTINCT r.rolname, ',') FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE d.datname LIKE 'move_%'")" = ephem_app ] \
+    && ok "both are on the other server, and belong to ePHEM's role there" || bad "on the other server: '$(on_other)'"
+[ "$(there "SELECT count(*) FROM ir_module_module WHERE state = 'installed'" move_odoo)" = "$(here "SELECT count(*) FROM ir_module_module WHERE state = 'installed'" ephem_app move_odoo)" ] \
+    && [ "$(there "SELECT string_agg(extname, ',' ORDER BY extname) FROM pg_extension WHERE extname <> 'plpgsql'" move_small)" = "pg_trgm,unaccent" ] \
+    && [ "$(there "SELECT last_value FROM place_id_seq" move_small)" = 500 ] \
+    && [ "$(there "SELECT count(*) FROM place_plain WHERE name % 'Place 42'" move_small)" -gt 0 ] 2>/dev/null \
+    && ok "the copies hold the modules, the extensions, the sequence, the index and the view" \
+    || bad "the copies are not complete"
+[ "$(here "SELECT count(*) FROM pg_database WHERE datname IN ('move_odoo', 'move_small')")" = 2 ] \
+    && ok "the originals are still here, untouched" || bad "an original is gone"
+
+OUT="$(db_move_to_other ephem_app ephem_app move_first move_small 2>&1)"; RC=$?
+expect "a name the other server already has: stopped before anything is copied" 1 \
+    "already has a database named 'move_small'" "Nothing was copied"
+[ "$(on_other)" = "move_odoo move_small" ] \
+    && ok "the database that was there is still there, and the other one was not copied" || bad "after a taken name: '$(on_other)'"
+
+OUT="$(db_move_to_other ephem_app ephem_app move_first move_refused 2>&1)"; RC=$?
+expect "the second copy refused by the other server: the move stops and says why" 1 \
+    "move_first: copied" "move_refused: the copy did not go through" "pg_stat_statements" \
+    "move_refused: the copy on the other server was taken away again" "move_first: the copy on the other server was taken away again"
+[ "$(on_other)" = "move_odoo move_small" ] \
+    && ok "nothing of the failed move is left on the other server, the earlier databases are" || bad "after a failed move: '$(on_other)'"
+
+OUT="$(db_move_to_other ephem_app ephem_app 'move it' 2>&1)"; RC=$?
+expect "a name with a space in it: refused, nothing tried" 1 "cannot be moved by setup"
+[ "$(there "SELECT count(*) FROM pg_database WHERE datname IN ('other_system', 'ephem_main')")" = 2 ] \
+    && ok "the databases the other server held before are all still there" || bad "a database of the other server is gone"
 
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

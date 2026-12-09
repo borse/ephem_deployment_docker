@@ -1359,6 +1359,133 @@ restore_foreign_roles() {  # restore_foreign_roles LOGFILE → "odoo" or "odoo, 
     grep '^ERROR' "$1" 2>/dev/null | sed -n 's/.*role "\([^"]*\)" does not exist.*/\1/p' | sort -u | paste -sd, - | sed 's/,/, /g' || true
 }
 
+# ── Moving databases to the other server ──────
+# setup.sh, on the run that takes a server from its own database container to
+# a PostgreSQL elsewhere: the databases are copied over before Odoo starts on
+# the other side. The originals are only read, and stay in this server's
+# volume. The two ends are functions, so that a test can put its own in place:
+#   db_local  this server's own container. The base compose file only: the
+#             override of a server whose database is elsewhere has no db service.
+#   db_other  the other server, from a throwaway container of the Odoo service:
+#             it carries the address, the role, the password and the protection.
+#             Never the running Odoo, which until the move is over still has the
+#             settings of the container. An authority file typed in this run is
+#             read from where it waits (ca.crt.new).
+db_local() { docker compose -f "$EPHEM_ROOT/docker-compose.yml" exec -T db "$@"; }
+db_other() {
+    local -a ca=()
+    if [ -s "$EPHEM_ROOT/$DB_CA_FILE.new" ]; then ca=(-e "PGSSLROOTCERT=/etc/ephem-db-client/ca.crt.new"); fi
+    compose run --rm -T --no-deps -e LC_ALL=C.UTF-8 ${ca[@]+"${ca[@]}"} --entrypoint "$1" odoo "${@:2}"
+}
+
+# What a database holds, as one line: "412 tables, 1830455 rows". Exact: it
+# counts every table, so it is for the two sides of a move, with Odoo stopped.
+# Empty when the database cannot be read.
+db_content_line() {  # db_content_line db_local|db_other ROLE DATABASE
+    "$1" psql -U "$2" -d "$3" -X -t -A -q -c "
+        SELECT count(*) || ' tables, ' || coalesce(sum((xpath('/row/n/text()',
+               query_to_xml(format('SELECT count(*) AS n FROM %I.%I', schemaname, tablename),
+                            false, true, '')))[1]::text::bigint), 0) || ' rows'
+        FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')" \
+        </dev/null 2>/dev/null | tr -d '\r' || true
+}
+
+# The copies a move that failed made on the other server: taken away again,
+# so that the next attempt finds that server as this one did.
+db_move_drop() {  # db_move_drop ROLE NAME...
+    local role="$1" n
+    shift
+    for n in "$@"; do
+        if db_other psql -U "$role" -d postgres -X -q -c "DROP DATABASE IF EXISTS \"$n\";" </dev/null >/dev/null 2>&1; then
+            echo -e "  ${CYAN}→${NC} $n: the copy on the other server was taken away again"
+        else
+            echo -e "  ${YELLOW}!${NC} $n: an unfinished copy is still on the other server. Its administrator drops it:"
+            echo "     DROP DATABASE \"$n\";"
+        fi
+    done
+}
+
+# Copy databases from this server's container to the other server, and compare
+# each copy with its original. Odoo must be stopped by the caller: nothing may
+# be written while this runs. Returns 0 when every copy is there and equal
+# (DB_MOVED lists them). Returns 1 with the other server as it was found: a
+# name that already exists there stops the move before anything is copied,
+# and when one copy fails, the copies this call made are dropped again.
+DB_MOVED=()
+db_move_to_other() {  # db_move_to_other LOCAL_ROLE OTHER_ROLE NAME...
+    local from_role="$1" to_role="$2" name there size log rc errs src dst clash=0
+    local -a made=()
+    shift 2
+    DB_MOVED=()
+    for name in "$@"; do
+        case "$name" in
+            ''|*[\"\'\\[:space:]]*)
+                echo -e "  ${RED}✗${NC} '$name': a name with a quote, a backslash or a space in it cannot be moved by setup."
+                return 1 ;;
+        esac
+    done
+    there=$(db_other psql -U "$to_role" -d postgres -X -t -A -q -c "SELECT datname FROM pg_database" </dev/null 2>/dev/null) || there=""
+    there=$(printf '%s\n' "$there" | tr -d '\r')
+    if [ -z "$there" ]; then
+        echo -e "  ${RED}✗${NC} The other server did not give the list of its databases: nothing was copied."
+        return 1
+    fi
+    for name in "$@"; do
+        if grep -qxF -- "$name" <<< "$there"; then
+            echo -e "  ${RED}✗${NC} The other server already has a database named '$name'."
+            clash=1
+        fi
+    done
+    if [ "$clash" = 1 ]; then
+        echo "     Nothing was copied. Two databases cannot have one name there: its administrator"
+        echo "     renames or drops the one that is there, or the one here is renamed first."
+        return 1
+    fi
+    for name in "$@"; do
+        size=$(db_local psql -U "$from_role" -d postgres -X -t -A -q -c \
+               "SELECT pg_size_pretty(pg_database_size('$name'))" </dev/null 2>/dev/null | tr -d '\r') || size=""
+        echo -e "  ${CYAN}→${NC} $name${size:+ ($size)}: copying, this can take a while"
+        if ! db_other psql -U "$to_role" -d postgres -X -q -c \
+             "CREATE DATABASE \"$name\" WITH TEMPLATE template0 ENCODING 'UTF8';" </dev/null; then
+            echo -e "  ${RED}✗${NC} $name: could not be created on the other server."
+            [ "${#made[@]}" -gt 0 ] && db_move_drop "$to_role" "${made[@]}"
+            return 1
+        fi
+        made+=("$name")
+        log=$(mktemp)
+        rc=0
+        # Without owners: everything belongs to the role that loads it, the one
+        # ePHEM uses there. A dump that stops halfway leaves a mark, because
+        # the exit code of a pipe is the one of its last command.
+        { db_local pg_dump -U "$from_role" -d "$name" --no-owner --no-privileges </dev/null 2>"$log.dump" \
+              || echo failed > "$log.stopped"; } \
+            | db_other psql -U "$to_role" -d "$name" -X -q >"$log" 2>&1 || rc=$?
+        errs=$(restore_error_count "$log")
+        if [ -s "$log.stopped" ] || [ "$rc" -ne 0 ] || [ "${errs:-0}" -gt 0 ]; then
+            echo -e "  ${RED}✗${NC} $name: the copy did not go through."
+            if [ -s "$log.stopped" ]; then
+                echo "     Reading it from this server stopped:"; head -3 "$log.dump" | sed 's/^/       /'
+            else
+                echo "     The other server refused part of it:"; grep '^ERROR' "$log" | head -3 | sed 's/^/       /'
+            fi
+            rm -f "$log" "$log.dump" "$log.stopped"
+            db_move_drop "$to_role" "${made[@]}"
+            return 1
+        fi
+        rm -f "$log" "$log.dump" "$log.stopped"
+        src=$(db_content_line db_local "$from_role" "$name"); dst=$(db_content_line db_other "$to_role" "$name")
+        if [ -z "$src" ] || [ "$src" != "$dst" ]; then
+            echo -e "  ${RED}✗${NC} $name: the copy does not hold what the original holds."
+            echo "     here: ${src:-could not be counted}   there: ${dst:-could not be counted}"
+            db_move_drop "$to_role" "${made[@]}"
+            return 1
+        fi
+        echo -e "  ${GREEN}✓${NC} $name: copied, and the same on both sides ($src)"
+        DB_MOVED+=("$name")
+    done
+    return 0
+}
+
 # ── Leftovers from another mode ───────────────
 # Files and containers a previous mode left behind. One line each on stdout;
 # returns 1 when something was found, 0 when clean.

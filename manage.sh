@@ -1747,6 +1747,51 @@ v2_autostart_label() {
 }
 
 # One line on the home screen until it is installed or declined here.
+# ── A newer version of these scripts ──────────
+# This folder is a git clone too, and nothing told a server that its origin
+# had moved on. In two parts, like the repositories in the table: the
+# comparison is against the last fetch and never touches the network; the
+# fetch runs at most once a day, in the background, and never asks for
+# anything (no password, no host key question), so a server without a way
+# out loses nothing. EPHEM_UPDATE_CHECK=0 in .env turns the fetch off; a
+# `git fetch` or `git pull` by hand feeds the comparison all the same.
+v2_scripts_check() {
+    local up now stamp="$V2_ROOT/.git/ephem-update-check"
+    [ "$(env_get EPHEM_UPDATE_CHECK)" = 0 ] && return 0
+    [ -d "$V2_ROOT/.git" ] || return 0
+    up=$(git -C "$V2_ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null) || return 0
+    case "$up" in */*) ;; *) return 0 ;; esac
+    now=$(date +%s)
+    [ $(( now - $(v2_mtime "$stamp") )) -lt 86400 ] && return 0
+    : > "$stamp" 2>/dev/null || return 0
+    (
+        export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10"
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 40 git -C "$V2_ROOT" fetch --quiet "${up%%/*}" "${up#*/}"
+        else
+            git -C "$V2_ROOT" fetch --quiet "${up%%/*}" "${up#*/}"
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+    return 0
+}
+
+v2_scripts_notice() {
+    local behind theirs mine
+    [ -d "$V2_ROOT/.git" ] || return 0
+    behind=$(git -C "$V2_ROOT" rev-list --count 'HEAD..@{upstream}' 2>/dev/null) || return 0
+    [ "${behind:-0}" -gt 0 ] 2>/dev/null || return 0
+    # What the newest release is about: the first line of its UPDATING.md.
+    theirs=$(git -C "$V2_ROOT" show '@{upstream}:UPDATING.md' 2>/dev/null \
+             | sed -n '1s/^# Updating an Existing Server (\(.*\))$/\1/p') || theirs=""
+    mine=$(sed -n '1s/^# Updating an Existing Server (\(.*\))$/\1/p' "$V2_ROOT/UPDATING.md" 2>/dev/null) || mine=""
+    echo ""
+    echo -e "  ${YELLOW}!${NC} A newer version of the ePHEM scripts in this folder is out ($behind change(s), $(v2_fetch_age "$V2_ROOT"))."
+    if [ -n "$theirs" ] && [ "$theirs" != "$mine" ]; then echo "     $theirs"; fi
+    echo "     To take it: leave this menu (x), then  git pull  in this folder. UPDATING.md says"
+    echo "     what it brings and whether there is anything to do after."
+}
+
 v2_autostart_notice() {
     is_wsl || return 0
     [ "$(env_get EPHEM_AUTOSTART_NOTICE)" = 0 ] && return 0
@@ -2265,12 +2310,14 @@ v2_run_verb() {  # v2_run_verb VERB: 1 when not a Run action on this home screen
 
 v2_home() {
     [ "$EPHEM_MODE" = dev-multi ] || v2_layout_offer
+    v2_scripts_check
     while true; do
         v2_load_tree
         v2_home_title
         v2_tree_table
         v2_dups_show
         v2_autostart_notice
+        v2_scripts_notice
         v2_home_options
         v2_prompt
         [ -n "$V2_ANS" ] || continue
