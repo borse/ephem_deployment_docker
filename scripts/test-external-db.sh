@@ -2,7 +2,7 @@
 # ──────────────────────────────────────────────
 # ePHEM: database on another server, checks (developer machine, not the server)
 #
-# Four parts, all in throwaway containers on a network of their own
+# Five parts, all in throwaway containers on a network of their own
 # (10.78.0.0/24); nothing of a running stack is touched.
 #
 #  1. The override file. server_override_write for the six combinations of
@@ -32,6 +32,12 @@
 #     a view) and belong to ePHEM's role there; a name already taken there
 #     stops the move before anything is copied; a copy the other server
 #     refuses takes the copies of that run away again.
+#  5. What the other server sees and when its certificate ends: looking
+#     whether the server answers (db_state) leaves no line in its log;
+#     scripts/db-cert-expiry.py reads the end of its certificate over a
+#     checked connection and says nothing for a server it cannot vouch for;
+#     the days left, the status text and the warning are worked out from the
+#     file that end is kept in, with no network.
 #
 # Needs: docker, openssl, python3; images borrs/ephem (the app image),
 # postgres:16-alpine and edoburu/pgbouncer (pulled if missing).
@@ -484,6 +490,95 @@ OUT="$(db_move_to_other ephem_app ephem_app 'move it' 2>&1)"; RC=$?
 expect "a name with a space in it: refused, nothing tried" 1 "cannot be moved by setup"
 [ "$(there "SELECT count(*) FROM pg_database WHERE datname IN ('other_system', 'ephem_main')")" = 2 ] \
     && ok "the databases the other server held before are all still there" || bad "a database of the other server is gone"
+
+# ── 5. What the other server sees, and its certificate's end ──
+echo; echo "Looking at the other server: no line in its log, and when its certificate ends"
+# db_exec the way it reaches another server: a container of the app image
+# with the environment the Odoo container has.
+db_exec() {
+    docker run --rm -i --network "$NET" --add-host "$NAME:$PG_IP" \
+        -e PGHOST="$NAME" -e PGPORT=5432 -e PGUSER=ephem_app -e PGPASSWORD="$PW" \
+        -e PGSSLMODE=verify-full -e PGSSLROOTCERT=/etc/ephem-db-client/ca.crt -e LC_ALL=C.UTF-8 \
+        -v "$T/client:/etc/ephem-db-client:ro" --entrypoint "$1" "$IMAGE" "${@:2}"
+}
+complaints() { docker logs "$PG" 2>&1 | grep -c 'FATAL:  database "ephem_app" does not exist' || true; }
+before=$(complaints)
+state=$( ( db_external() { return 0; }; db_state ) )
+[ "$state" = running ] && [ "$(complaints)" = "$before" ] \
+    && ok "looking whether it answers (db_state): running, and no line in the other server's log" \
+    || bad "db_state said '$state', and the other server logged $(( $(complaints) - before )) line(s)"
+db_exec pg_isready -q -t 5 </dev/null >/dev/null 2>&1
+[ "$(complaints)" -gt "$before" ] && ok "the same look with no database named does leave a FATAL line there (why -d postgres is given)" \
+    || bad "pg_isready with no database named left no line: the reason for -d postgres is gone"
+
+cert_end() {  # cert_end CLIENT-DIR HOST ADDRESS → the script's output; its exit code in RC
+    OUT="$(docker run --rm -i --network "$NET" --add-host "$2:$3" -e PGHOST="$2" -e PGPORT=5432 \
+        -e PGSSLROOTCERT=/etc/ephem-db-client/ca.crt -v "$1:/etc/ephem-db-client:ro" \
+        --entrypoint python3 "$IMAGE" -I - < "$REPO/scripts/db-cert-expiry.py" 2>&1)"; RC=$?
+}
+want=$(date -u -d "$(openssl x509 -in "$T/pg/server.crt" -noout -enddate | cut -d= -f2)" +%s)
+cert_end "$T/client" "$NAME" "$PG_IP"
+[ "$RC" = 0 ] && [ "$OUT" = "$want $NAME 5432" ] && ok "the end of the server's certificate, read over a checked connection ($(date -u -d "@$want" +%F)), with the server it came from" \
+    || bad "db-cert-expiry.py gave '$OUT' (exit $RC), the certificate says $want"
+cert_end "$T/wrongca" "$NAME" "$PG_IP"
+[ "$RC" != 0 ] && [ -z "$OUT" ] && ok "a certificate the authority file does not vouch for: no date, exit 1" \
+    || bad "with the wrong authority file it gave '$OUT' (exit $RC)"
+cert_end "$T/client" "$NAME" "$PLAIN_IP"
+[ "$RC" != 0 ] && [ -z "$OUT" ] && ok "a server without TLS: no date, exit 1" || bad "without TLS it gave '$OUT' (exit $RC)"
+cert_end "$T/client" "$NAME" "10.78.0.250"
+[ "$RC" != 0 ] && [ -z "$OUT" ] && ok "no server at that address: no date, exit 1" || bad "with nothing there it gave '$OUT' (exit $RC)"
+
+# The file and what is read from it: no network, no container.
+C="$T/certproj"; mkdir -p "$C/db-client" "$C/scripts"; cp "$REPO/scripts/db-cert-expiry.py" "$C/scripts/"
+printf 'EPHEM_MODE=server\nSERVER_DATABASE=external\nDB_HOST=%s\nDB_SSLMODE=verify-full\n' "$NAME" > "$C/.env"
+in_c() { ( EPHEM_ROOT="$C"; cd "$C" || exit 1; "$@" ); }
+stamp() { echo $(( $(date +%s) + $1 )) > "$C/db-client/server-cert.expires"; }
+stamp $(( 200 * 86400 + 3600 ))
+[ "$(in_c db_cert_days)" = 200 ] && [ -z "$(in_c db_cert_warning)" ] && has "$(in_c db_cert_status_text)" "valid until" && has "$(in_c db_cert_status_text)" "(200 days)" \
+    && ok "200 days left: said in the status line, no warning" || bad "200 days: days '$(in_c db_cert_days)', status '$(in_c db_cert_status_text)', warning '$(in_c db_cert_warning | head -1)'"
+stamp $(( 12 * 86400 + 3600 ))
+[ "$(in_c db_cert_days)" = 12 ] && has "$(in_c db_cert_warning)" "expires in 12 day(s)" && has "$(in_c db_cert_warning)" "$NAME" && has "$(in_c db_cert_status_text)" "expires in 12 day(s)" \
+    && ok "12 days left: the warning names the server and the day" || bad "12 days: days '$(in_c db_cert_days)', warning '$(in_c db_cert_warning | head -1)'"
+stamp 3600
+[ "$(in_c db_cert_days)" = 0 ] && has "$(in_c db_cert_warning)" "expires in 0 day(s)" && ok "its last day counts as 0 days left, not as expired" \
+    || bad "last day: days '$(in_c db_cert_days)'"
+stamp -3600
+[ "$(in_c db_cert_days)" = -1 ] && has "$(in_c db_cert_warning)" "expired on" && has "$(in_c db_cert_status_text)" "EXPIRED on" \
+    && ok "an hour past its end: expired, said as such" || bad "past its end: days '$(in_c db_cert_days)', warning '$(in_c db_cert_warning | head -1)'"
+stamp $(( 12 * 86400 ))
+( EPHEM_ROOT="$C"; cd "$C" || exit 1; set_env_key DB_SSLMODE require )
+[ -z "$(in_c db_cert_days)" ] && [ -z "$(in_c db_cert_warning)" ] && [ -z "$(in_c db_cert_status_text)" ] \
+    && ok "certificate not checked (require): its end stops nothing, so nothing is said" || bad "with require something was said: '$(in_c db_cert_warning | head -1)'"
+( EPHEM_ROOT="$C"; cd "$C" || exit 1; set_env_key DB_SSLMODE verify-full; set_env_key SERVER_DATABASE local )
+[ -z "$(in_c db_cert_days)" ] && [ -z "$(in_c db_cert_warning)" ] && ok "database in this server's own container: nothing is said" \
+    || bad "with its own container something was said: '$(in_c db_cert_warning | head -1)'"
+( EPHEM_ROOT="$C"; cd "$C" || exit 1; set_env_key SERVER_DATABASE external )
+rm -f "$C/db-client/server-cert.expires"
+[ -z "$(in_c db_cert_days)" ] && [ -z "$(in_c db_cert_warning)" ] && [ -z "$(in_c db_cert_status_text)" ] \
+    && ok "end not known yet (no file): nothing is said, nothing fails" || bad "with no file something was said"
+# db_cert_refresh: the answer of the Odoo container, written down; no answer keeps the file.
+refresh_with() {  # refresh_with ODOO-STATE ANSWER
+    ( EPHEM_ROOT="$C"; cd "$C" || exit 1
+      svc_state() { echo "$S"; }; compose() { cat >/dev/null; printf '%s' "$A"; [ -n "$A" ]; }
+      S="$1"; A="$2"; db_cert_refresh )
+}
+refresh_with running "$(( want + 86400 )) other.example 5432"
+refresh_with running "$(( want + 86400 )) $NAME 6432"
+[ ! -e "$C/db-client/server-cert.expires" ] && ok "the answer of a container still set for another server (name, or port) is not written down" \
+    || bad "an answer for another server was written: '$(cat "$C/db-client/server-cert.expires" 2>/dev/null)'"
+refresh_with running "$want $NAME 5432"
+[ "$(cat "$C/db-client/server-cert.expires" 2>/dev/null)" = "$want" ] && ok "db_cert_refresh writes down what the server answered" \
+    || bad "after a refresh the file holds '$(cat "$C/db-client/server-cert.expires" 2>/dev/null)'"
+refresh_with running ""; rc1=$?
+refresh_with running "Traceback (most recent call last)"; rc2=$?
+refresh_with exited "12345 $NAME 5432"; rc3=$?
+[ "$rc1$rc2$rc3" = 000 ] && [ "$(cat "$C/db-client/server-cert.expires" 2>/dev/null)" = "$want" ] \
+    && ok "no answer, a wrong answer, Odoo stopped: the file stays as it is, and the caller does not fail" \
+    || bad "a refresh that got nothing: exit codes $rc1$rc2$rc3, file '$(cat "$C/db-client/server-cert.expires" 2>/dev/null)'"
+( EPHEM_ROOT="$C"; cd "$C" || exit 1; set_env_key DB_SSLMODE require )
+refresh_with running "$want $NAME 5432"
+[ ! -e "$C/db-client/server-cert.expires" ] && ok "once the certificate is no longer checked, the file is taken away" \
+    || bad "the file is still there although the certificate is not checked"
 
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

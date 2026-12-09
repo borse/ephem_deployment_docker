@@ -404,6 +404,22 @@ github_ssh_help() {
     echo ""
 }
 
+# addons/$CORE_NAME holds files and is not a git clone: modules that were
+# handed over as files and put there by hand (a server with no way out to
+# GitHub), or somebody's work. Not ours to replace: setup used to remove the
+# folder before downloading, whatever was in it.
+core_folder_by_hand() { [ ! -d "$CORE_TARGET/.git" ] && [ -n "$(ls -A "$CORE_TARGET" 2>/dev/null)" ]; }
+
+core_folder_by_hand_note() {
+    local n=0 m
+    for m in "$CORE_TARGET"/*/__manifest__.py; do [ -f "$m" ] && n=$((n + 1)); done
+    echo -e "${YELLOW}!${NC} addons/$CORE_NAME holds files ($n module(s)) and is not a git clone: left as it is."
+    echo "   Setup downloads nothing over it and has no origin to compare it with. Module"
+    echo "   updates run on what is in it (bash manage.sh, u), after you replace the files."
+    echo "   To have the modules from GitHub instead: move that folder away, then"
+    echo "   bash scripts/clone-addons.sh"
+}
+
 # Every git source inside PARENT (addons/): fetch, say how far behind each
 # is, offer ONE pull for all of them. Sets ADDONS_UPDATED=true when anything
 # was pulled (the module update warning at the end depends on it).
@@ -419,7 +435,10 @@ check_addons_updates() {  # check_addons_updates PARENT
             continue
         fi
         cur=$(git -C "$dir" branch --show-current 2>/dev/null) || cur=""
-        if [ -z "$cur" ] || ! git -C "$dir" fetch origin 2>/dev/null; then
+        # A fetch that fails gets one more try when the host has another way
+        # that answers (port 443 where port 22 was closed since the clone).
+        if [ -z "$cur" ] || ! { git -C "$dir" fetch origin 2>/dev/null \
+                                || { deploy_route_repair "$dir" && git -C "$dir" fetch origin 2>/dev/null; }; }; then
             echo -e "${YELLOW}!${NC} addons/$s: could not reach origin — skipping the update check (no internet or SSH issue)"
             continue
         fi
@@ -1279,7 +1298,8 @@ if [ "$MODE" = "server" ]; then
             break
         done
         # Letters, digits and a few signs: what .env, the compose file and
-        # odoo.conf all carry unchanged.
+        # odoo.conf all carry unchanged. The request page says the same to the
+        # administrator who sets it (scripts/external-db.sh request, point 3).
         while :; do
             if [ -n "$(env_get DB_PASSWORD)" ]; then HINT="Enter keeps the one in .env"; else HINT="Enter = setup makes a strong one, to be set on that server"; fi
             read -r -s -p "Its password there (hidden) [$HINT]: " ANSWER
@@ -1938,6 +1958,8 @@ if [ "$MODE" = "developer" ]; then
         echo -e "${GREEN}✓${NC} addons/$CORE_NAME already cloned"
         echo "  Checking for updates..."
         check_addons_updates "$ADDONS_PARENT"
+    elif core_folder_by_hand; then
+        core_folder_by_hand_note
     else
         echo ""
         echo "Which branch do you want to work on?"
@@ -2195,7 +2217,10 @@ if [ "$MODE" != "developer" ]; then
         echo -e "${GREEN}✓${NC} addons/$CORE_NAME has the ePHEM modules (Git repo)"
         echo "  Checking for updates..."
         check_addons_updates "$ADDONS_PARENT"
+    elif core_folder_by_hand; then
+        core_folder_by_hand_note
     else
+        # Empty, or not there yet: nothing of anyone's is in it.
         echo -e "${YELLOW}!${NC} Downloading ePHEM modules into addons/$CORE_NAME..."
         mkdir -p "$ADDONS_PARENT"
         rm -rf "$CORE_TARGET"
@@ -2208,9 +2233,20 @@ if [ "$MODE" != "developer" ]; then
         # fingerprints (scripts/ssh-hostkeys-lib.sh, loaded through stack-lib.sh).
         # Before the key is tested or used, and on every pass: a run that stopped
         # here once must not go on without it.
-        if ! known_host_add github.com; then
-            echo -e "${RED}✗${NC} GitHub's SSH host key could not be verified; not trusting it."
-            echo "     Check the network (and that nothing sits between this server and GitHub), then re-run: bash setup.sh"
+        # GitHub is reached on port 22, or on its port 443 where a firewall lets
+        # nothing out on 22; the deploy key's alias is pointed at the one that
+        # answers (deploy_route_apply, scripts/stack-lib.sh).
+        if ! deploy_route_apply "$CORE_NAME" github.com; then
+            if [ -z "$DEPLOY_ROUTE" ]; then
+                echo -e "${RED}✗${NC} GitHub does not answer from this server: not on port 22 (github.com),"
+                echo "     not on port 443 (ssh.github.com). The ePHEM modules are downloaded over one"
+                echo "     of the two: have one opened, outgoing, then re-run: bash setup.sh"
+                echo "     (Where neither can be opened, the modules can be put into addons/$CORE_NAME"
+                echo "     as files, by hand: setup then leaves that folder as it is.)"
+            else
+                echo -e "${RED}✗${NC} GitHub's SSH host key could not be verified; not trusting it."
+                echo "     Check the network (and that nothing sits between this server and GitHub), then re-run: bash setup.sh"
+            fi
             exit 1
         fi
 
@@ -2278,6 +2314,15 @@ Host github-ephem-addons
     IdentitiesOnly yes
 SSHEOF
                     chmod 600 "$HOME/.ssh/config"
+                    # The block is new: give it the way found above, when that
+                    # is not port 22.
+                    if [ -n "$DEPLOY_ROUTE" ] && [ "$DEPLOY_ROUTE" != "github.com 22" ]; then
+                        # shellcheck disable=SC2086  # two words: name and port
+                        if ssh_alias_set_route github-ephem-addons $DEPLOY_ROUTE; then
+                            # shellcheck disable=SC2086
+                            ssh_route_note github-ephem-addons github.com $DEPLOY_ROUTE
+                        fi
+                    fi
                 fi
 
                 echo -e "${GREEN}✓${NC} Deploy key generated"

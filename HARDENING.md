@@ -244,8 +244,13 @@ enforces whatever the choice, with no setting to turn it off:
 - **A check before Odoo starts**, repeated by the Security check of
   `bash manage.sh` and at any time with `bash scripts/external-db.sh check`.
   With the certificate checked it also reports the day that certificate
-  expires (a warning from 30 days before: once expired, Odoo cannot connect
-  at all). A change of address, role, password or protection in setup counts
+  expires: once expired, Odoo cannot connect at all. That day is watched
+  without anybody running the check: from 30 days before, the first screen
+  of `bash manage.sh` shows a warning and the nightly backup writes one into
+  its log (`backups/backup.log`, lines with WARNING), and the status screen
+  shows the days left. Renew it before then; a certificate from the same
+  authority needs nothing on the ePHEM server.
+  A change of address, role, password or protection in setup counts
   only once the check has passed with it; until then, and when the run is
   stopped, the server keeps what it worked with.
 - **Its own databases only**: lists, backups, restores and deletes never
@@ -271,6 +276,9 @@ server's address filled in):
   `all` databases is needed: ePHEM creates its databases itself and listens
   on the one named `postgres` for its live updates. A line limited to one
   database is the usual reason the chat stops working on a split setup.
+- The role's password: 12 characters or more, from letters, digits and
+  `_ . ~ + = @ % ^ , : / -`. ePHEM keeps it in three files, and only these
+  signs come through all of them unchanged; setup refuses any other.
 - The superuser of that server logs in locally only.
 - No connection pooler in transaction mode in between (it breaks the live
   updates), and no timeout that closes idle sessions.
@@ -280,6 +288,13 @@ server's address filled in):
 
 Keep both machines in the same site and on the same private network: a page
 makes hundreds of queries, and the check reports the time each one takes.
+
+What that server's log shows of ePHEM: its role's connections from the
+ePHEM server's address, to ePHEM's databases and to the one named
+`postgres` (the live updates, and every look at whether the server
+answers). Day to day (the menus, the check, the nightly backup, module
+updates) that leaves no `FATAL` line there, so one from that address is
+worth a question.
 
 ## 6. Backups that survive the server
 

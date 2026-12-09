@@ -86,10 +86,14 @@ fi
 # shellcheck source=scripts/ssh-hostkeys-lib.sh
 source "$(cd "$(dirname "$0")" && pwd)/ssh-hostkeys-lib.sh"
 if ! ssh-keygen -F github.com -f ~/.ssh/known_hosts >/dev/null 2>&1; then
-    if known_host_add github.com; then
-        echo -e "${GREEN}✓${NC} GitHub host key trusted (matches GitHub's published fingerprints)"
+    # Port 22, or GitHub's port 443 where a firewall lets nothing out on 22.
+    # scripts/clone-addons.sh points the alias at the one that answers.
+    # shellcheck disable=SC2086  # two words on purpose: name and port
+    if ROUTE=$(ssh_route_pick github.com) && known_host_add $ROUTE; then
+        echo -e "${GREEN}✓${NC} GitHub host key trusted (matches GitHub's published fingerprints; reached as ${ROUTE% *}, port ${ROUTE#* })"
     else
-        echo -e "${RED}✗${NC} GitHub's host key could not be verified. Stopping: fix the network and run this again."
+        echo -e "${RED}✗${NC} GitHub's host key could not be verified (it has to answer on port 22, or on port 443 as ssh.github.com)."
+        echo "   Stopping: fix the network and run this again."
         exit 1
     fi
 fi

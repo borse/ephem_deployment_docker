@@ -1004,8 +1004,100 @@ ensure_deploy_key() {  # ensure_deploy_key NAME HOST
         printf '\nHost %s\n    HostName %s\n    User git\n    IdentityFile %s\n    IdentitiesOnly yes\n' "$alias" "$2" "$key" >> "$cfg"
         chmod 600 "$cfg"
     fi
-    # Host keys: github.com only with GitHub's published fingerprints.
-    known_host_add "$2" || true
+    # The way that works from here (port 22, or the host's port 443), and its
+    # host keys: GitHub's only with GitHub's published fingerprints.
+    deploy_route_apply "$1" "$2" || true
+}
+
+# ── The way to a git host: port 22, or its port 443 ──
+# A network that lets nothing out on port 22 cannot clone over SSH the usual
+# way. GitHub, GitLab and Bitbucket answer on port 443 too, under another name
+# (ssh_alt_route, scripts/ssh-hostkeys-lib.sh). An ssh alias of ours carries
+# the way in its own block of ~/.ssh/config (HostName, and Port when it is
+# not 22), so everything that goes through the alias (clone, fetch, pull)
+# follows without knowing.
+
+# "HOSTNAME PORT" of an alias, from its block; nothing when it has none.
+ssh_alias_route() {  # ssh_alias_route ALIAS
+    awk -v a="$1" '
+        $1 == "Host" { inb = (NF == 2 && $2 == a); next }
+        inb && tolower($1) == "hostname" { h = $2 }
+        inb && tolower($1) == "port" { p = $2 }
+        END { if (h != "") print h, (p == "" ? 22 : p) }' "$HOME/.ssh/config" 2>/dev/null
+}
+
+# Write the way into the alias's block, and leave every other line of the
+# file as it is.
+ssh_alias_set_route() {  # ssh_alias_set_route ALIAS HOSTNAME PORT
+    local cfg="$HOME/.ssh/config" content
+    [ -f "$cfg" ] || return 1
+    content=$(awk -v a="$1" -v h="$2" -v p="$3" '
+        $1 == "Host" { inb = (NF == 2 && $2 == a); print; next }
+        inb && tolower($1) == "hostname" { print "    HostName " h; if (p != 22) print "    Port " p; next }
+        inb && tolower($1) == "port" { next }
+        { print }' "$cfg") || return 1
+    [ -n "$content" ] || return 1
+    printf '%s\n' "$content" > "$cfg"
+}
+
+ssh_route_note() {  # ssh_route_note ALIAS HOST NAME PORT
+    if [ "$4" = 22 ]; then
+        echo -e "  ${CYAN}→${NC} $2 answers on port 22 again: $1 goes there." >&2
+    else
+        echo -e "  ${CYAN}→${NC} Port 22 to $2 does not answer from here: $1 goes through port $4 ($3) instead." >&2
+    fi
+}
+
+# Make the alias of a source go the way that works from here, and trust the
+# host keys of that way. DEPLOY_ROUTE holds the way afterwards ("NAME PORT"),
+# empty when the host answers on none. Returns 1 then, and when the keys
+# could not be trusted. Before the alias exists it only settles the way and
+# the keys: ensure_deploy_key calls it again once the block is written.
+DEPLOY_ROUTE=""
+deploy_route_apply() {  # deploy_route_apply NAME HOST
+    local alias host cur route
+    alias=$(deploy_alias_for "$1"); host=$(ssh_base_host "$2")
+    cur=$(ssh_alias_route "$alias")
+    DEPLOY_ROUTE=""
+    # shellcheck disable=SC2086  # $cur is two words on purpose: name and port
+    route=$(ssh_route_pick "$host" $cur) || return 1
+    DEPLOY_ROUTE="$route"
+    # shellcheck disable=SC2086
+    known_host_add $route || return 1
+    if [ -n "$cur" ] && [ "$cur" != "$route" ]; then
+        # shellcheck disable=SC2086
+        ssh_alias_set_route "$alias" $route || return 1
+        # shellcheck disable=SC2086
+        ssh_route_note "$alias" "$host" $route
+    fi
+    return 0
+}
+
+# A fetch or a pull from the origin of a clone failed. When it goes through
+# an alias of ours and the way that alias uses no longer answers (a firewall
+# that closed port 22 since the clone, or port 443 since), switch the alias
+# to the host's other way when that one answers. Returns 0 only when the
+# alias was switched: the caller then tries once more. A way that still
+# answers is left alone, whatever stopped the fetch.
+deploy_route_repair() {  # deploy_route_repair CLONE-DIR
+    local url alias cur host route
+    # The address as it is written in the clone, before any rewriting by git.
+    url=$(git -C "$1" config --get remote.origin.url 2>/dev/null) || return 1
+    case "$url" in git@*:*) alias="${url#git@}"; alias="${alias%%:*}" ;; *) return 1 ;; esac
+    cur=$(ssh_alias_route "$alias"); [ -n "$cur" ] || return 1
+    # shellcheck disable=SC2086  # two words on purpose: name and port
+    if ssh_answers $cur; then return 1; fi
+    host=$(ssh_base_host "${cur%% *}")
+    if [ "$cur" = "$host 22" ]; then route=$(ssh_alt_route "$host"); else route="$host 22"; fi
+    # shellcheck disable=SC2086
+    [ -n "$route" ] && ssh_answers $route || return 1
+    # shellcheck disable=SC2086
+    known_host_add $route || return 1
+    # shellcheck disable=SC2086
+    ssh_alias_set_route "$alias" $route || return 1
+    # shellcheck disable=SC2086
+    ssh_route_note "$alias" "$host" $route
+    return 0
 }
 
 # The box operators copy into an email or into the repository settings.
@@ -1299,10 +1391,100 @@ db_exec() {  # db_exec PROGRAM [ARG...]
 # for a database on another server (no answer on its port within 5 seconds).
 db_state() {
     if db_external; then
-        if db_exec pg_isready -q -t 5 </dev/null >/dev/null 2>&1; then echo running; else echo unreachable; fi
+        # -d postgres: with no database named, the client asks for one named
+        # after the role, and the other server writes a FATAL line into its
+        # log at every look ("database ... does not exist"), for its
+        # administrator to wonder about.
+        if db_exec pg_isready -q -t 5 -d postgres </dev/null >/dev/null 2>&1; then echo running; else echo unreachable; fi
     else
         svc_state db
     fi
+}
+
+# ── The database server's certificate: how long it has left ──
+# With the certificate checked (DB_SSLMODE=verify-full) an expired one stops
+# Odoo altogether: no connection is made any more. The check says how long it
+# has left, but only to somebody who runs it. So the end of its validity is
+# kept in a small file next to the authority file, and read from there with
+# no network: the menu shows a line once fewer than DB_CERT_WARN_DAYS days
+# are left, and the nightly backup writes one into its log. The file is
+# written by the check, by the status screen, by the backup and, at most once
+# a day and in the background, when the menu opens.
+DB_CERT_STAMP="$DB_CLIENT_DIR/server-cert.expires"    # one line: seconds since 1970
+DB_CERT_WARN_DAYS=30
+
+db_cert_tracked() { db_external && [ "$(db_sslmode)" = verify-full ]; }
+
+# Ask the server, through the running Odoo container (it holds the address
+# and the authority file), and write the answer down. Quiet, and never the
+# reason a caller fails: no answer leaves the file as it is.
+db_cert_refresh() {
+    local svc="${ODOO_SVC:-odoo}" answer when host port
+    if ! db_cert_tracked; then rm -f "$EPHEM_ROOT/$DB_CERT_STAMP" 2>/dev/null; return 0; fi
+    [ "$(svc_state "$svc")" = running ] || return 0
+    answer=$(compose exec -T "$svc" python3 -I - < "$EPHEM_ROOT/scripts/db-cert-expiry.py" 2>/dev/null | tr -d '\r') || answer=""
+    read -r when host port <<< "$answer" || true
+    [[ "${when:-}" =~ ^[0-9]+$ ]] || return 0
+    # A container that was started for an earlier server (setup is on its way
+    # to another one) answers for that one: not what .env names now.
+    [ "${host:-}" = "$(db_host)" ] && [ "${port:-}" = "$(db_port)" ] || return 0
+    printf '%s\n' "$when" > "$EPHEM_ROOT/$DB_CERT_STAMP" 2>/dev/null || true
+    return 0
+}
+
+# The end of validity as the file has it; nothing when it is not known.
+db_cert_end() {
+    local when
+    db_cert_tracked || return 0
+    when=$(head -1 "$EPHEM_ROOT/$DB_CERT_STAMP" 2>/dev/null) || return 0
+    if [[ "$when" =~ ^[0-9]+$ ]]; then echo "$when"; fi
+    return 0
+}
+
+# Whole days left (0 on its last day, negative once it has expired); nothing
+# when the end is not known.
+db_cert_days() {
+    local when left
+    when=$(db_cert_end); [ -n "$when" ] || return 0
+    left=$(( when - $(date +%s) ))
+    if [ "$left" -ge 0 ]; then echo $(( left / 86400 )); else echo $(( -((-left + 86399) / 86400) )); fi
+}
+
+db_cert_date() {  # db_cert_date EPOCH → 2027-01-31
+    date -u -d "@$1" +%F 2>/dev/null || date -u -r "$1" +%F 2>/dev/null || echo "?"
+}
+
+# For a status row: "valid until 2027-01-31 (364 days)". Nothing when the
+# end is not known.
+db_cert_status_text() {
+    local when days
+    when=$(db_cert_end); [ -n "$when" ] || return 0
+    days=$(db_cert_days)
+    if [ "$days" -lt 0 ]; then
+        echo "EXPIRED on $(db_cert_date "$when"): Odoo cannot connect until it is renewed"
+    elif [ "$days" -lt "$DB_CERT_WARN_DAYS" ]; then
+        echo "expires in $days day(s), on $(db_cert_date "$when"): to be renewed now"
+    else
+        echo "valid until $(db_cert_date "$when") ($days days)"
+    fi
+}
+
+# The warning, as plain lines (the caller adds its own mark and indent).
+# Nothing while there is time left, or while the end is not known.
+db_cert_warning() {
+    local when days
+    when=$(db_cert_end); [ -n "$when" ] || return 0
+    days=$(db_cert_days)
+    [ "$days" -lt "$DB_CERT_WARN_DAYS" ] || return 0
+    if [ "$days" -lt 0 ]; then
+        echo "The certificate of the database server ($(db_host)) expired on $(db_cert_date "$when")."
+        echo "Odoo cannot connect to it until its administrator has renewed it."
+    else
+        echo "The certificate of the database server ($(db_host)) expires in $days day(s), on $(db_cert_date "$when")."
+        echo "Once it has expired Odoo cannot connect at all: ask its administrator to renew it now."
+    fi
+    echo "A new certificate from the same authority needs nothing here. A new self signed one:"
+    echo "bash setup.sh, with its file. To look again: bash scripts/external-db.sh check"
 }
 
 # What to tell someone when db_state is not "running".

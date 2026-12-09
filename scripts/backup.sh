@@ -188,6 +188,13 @@ if [ "${#SKIPPED[@]}" -gt 0 ]; then
     echo "[$TIMESTAMP]         anything else:  docker compose exec db psql -U $DB_USER -d postgres -c '\\l'" >&2
     exit 1
 fi
+# With the database on another server and its certificate checked: an
+# expired certificate stops Odoo altogether. This run talks to that server
+# every night, so it is where the warning is sure to be written.
+db_cert_refresh
+while IFS= read -r line; do
+    if [ -n "$line" ]; then echo "[$TIMESTAMP] WARNING: $line" >&2; fi
+done < <(db_cert_warning)
 echo "[$TIMESTAMP] Backup complete."
 
 # Tell the monitor we succeeded (only reached if everything above passed)

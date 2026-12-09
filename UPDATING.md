@@ -77,9 +77,35 @@ What it delivers:
    what the new release is about. It pulls nothing by itself, and
    `EPHEM_UPDATE_CHECK=0` in `.env` turns the look off. This starts with the
    release after this one: the menu a server has today cannot tell it.
+13. **Setup never deletes a modules folder somebody filled by hand.** Where
+   `addons/ePHEM-core` held files and was not a git clone (modules handed
+   over as files, on a server with no way to GitHub), setup removed the
+   folder before trying to download. It now leaves it exactly as it is and
+   says so, and module updates see the modules in it: replace the files,
+   update, and the ones that changed are updated.
+14. **The modules also come over port 443.** A network that lets nothing
+   out on port 22 could not download them. Setup and
+   `scripts/clone-addons.sh` now try GitHub's port 443 (`ssh.github.com`)
+   when port 22 does not answer, point the deploy key at the way that
+   works, and say which one it is. GitHub's host keys are held to its
+   published fingerprints on both. A server whose port 22 was closed after
+   its modules were downloaded is switched the same way at its next fetch.
+15. **The day the database server's certificate ends is watched.** With the
+   certificate checked, an expired one stops Odoo altogether, and until now
+   only somebody who ran the check saw it coming. From 30 days before, the
+   first screen of `bash manage.sh` shows a warning and the nightly backup
+   writes one into its log; the status screen shows the days left.
+16. **Nothing is written into the other server's log at every look.** Each
+   time the menu asked whether the database server answers, that server
+   logged `FATAL: database "..." does not exist`. It no longer does.
+17. **The page for the database server's administrator says which password
+   ePHEM can carry**: 12 characters or more, from letters, digits and
+   `_ . ~ + = @ % ^ , : / -`. Setup refused other signs at its own
+   question, after the administrator had already set them.
 
-Full description: README → Where the database is. For its administrator:
-HARDENING.md, section 5d.
+Full description: README → Where the database is, and ePHEM Custom Modules
+for 13 and 14. For the administrator of the database server: HARDENING.md,
+section 5d.
 
 ## Steps (run on each server)
 
@@ -117,6 +143,11 @@ grep '^DB_SSLMODE=' .env
 
 # Everything else, in one place
 bash manage.sh        # v (Status and checks), then c (Security check)
+                      # with the certificate checked, v also shows a row
+                      # "Its certificate": the day it ends and the days left
+
+# Which way the modules come from GitHub (a Port 443 line: port 22 is closed here)
+grep -A2 '^Host github-ephem-addons' ~/.ssh/config
 ```
 
 Then open ePHEM in two browsers as two users and send a chat message from

@@ -55,14 +55,21 @@ if [ -d "$TARGET" ] && [ -n "$(ls -A "$TARGET" 2>/dev/null)" ]; then
          "Move that folder away, then run this again."
 fi
 
-# GitHub's host keys, accepted only when they match its published fingerprints.
-if ! known_host_add github.com; then
+# The key and its ssh alias, made now when setup has not made them yet (then
+# the answer below is "no access yet", with the key to send). The alias is
+# pointed at the way to GitHub that answers from here: port 22, or GitHub's
+# port 443 where a firewall lets nothing out on 22. GitHub's host keys are
+# accepted on either way only when they match its published fingerprints.
+ensure_deploy_key "$CORE_NAME" github.com
+if [ -z "$DEPLOY_ROUTE" ]; then
+    fail "GitHub does not answer from this server: not on port 22 (github.com), not on port 443 (ssh.github.com). Nothing was changed." \
+         "The modules are downloaded over one of the two: have one opened, outgoing, then run this again."
+fi
+# shellcheck disable=SC2086  # two words on purpose: name and port
+if ! known_host_add $DEPLOY_ROUTE; then
     fail "GitHub's SSH host key could not be verified; not trusting it." \
          "Check the network (and that nothing sits between this server and GitHub), then run this again."
 fi
-# The key and its ssh alias, made now when setup has not made them yet (then
-# the answer below is "no access yet", with the key to send).
-ensure_deploy_key "$CORE_NAME" github.com
 
 echo "Asking GitHub whether this machine's deploy key has access..."
 SSH_OUTPUT="$(ssh -o BatchMode=yes -o ConnectTimeout=15 -T "git@$ALIAS" 2>&1 </dev/null || true)"
@@ -77,7 +84,7 @@ if ! printf '%s' "$SSH_OUTPUT" | grep -qi "successfully authenticated"; then
     fi
     fail "GitHub could not be reached, so the key could not be tested. Nothing was changed." \
          "ssh said: $(printf '%s' "$SSH_OUTPUT" | tail -1)" \
-         "Check the network (port 22 to github.com), then run this again."
+         "Check the network (port 22 to github.com, or port 443 to ssh.github.com), then run this again."
 fi
 ok "Access granted"
 

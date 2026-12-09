@@ -107,6 +107,12 @@ It connects to:                 ${host:-(the name in your certificate)}, port $p
      CREATE ROLE "$role" LOGIN CREATEDB NOSUPERUSER NOCREATEROLE
        NOREPLICATION NOBYPASSRLS PASSWORD '(agreed over a safe channel)';
 
+   The password: 12 characters or more, from letters, digits and
+   _ . ~ + = @ % ^ , : / -   Other signs (such as ! # \$ & * ' " and
+   spaces) do not survive the files ePHEM keeps it in, and its setup
+   refuses them. A long random one is best; setup can also make one, for
+   you to set here (ALTER ROLE ... PASSWORD).
+
 4. pg_hba.conf: this line for the role, and no wider one:
 
      $kind  all  $role  ${me:-EPHEM_SERVER_ADDRESS}/32  scram-sha-256
@@ -183,6 +189,11 @@ cmd_check() {
     rc=0
     compose run --rm -T --no-deps ${ca_env[@]+"${ca_env[@]}"} --entrypoint python3 "${ODOO_SVC:-odoo}" \
         -I - "$@" --sslmode "$mode" < scripts/external-db-check.py 2> "$err" || rc=$?
+    # The check has just said how long the certificate has left: the file
+    # the menu and the backup read is brought up to date with it (it asks
+    # through the running Odoo container, so not while setup is still on
+    # its way to starting one).
+    db_cert_refresh
     case "$rc" in
         0)  rm -f "$err"; return 0 ;;
         10) rm -f "$err"; return 1 ;;

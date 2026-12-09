@@ -104,6 +104,7 @@ Here's how each mode works:
 - At least **2 GB RAM**
 - **SSH access** (for remote servers) or a terminal (for local machines)
 - **A domain name** (for production servers with SSL) — pointed at the server's IP via a DNS A record
+- **A way out to the internet** (servers): Docker Hub over HTTPS for the images, and GitHub for the ePHEM modules, over SSH on port 22 or on port 443 (setup takes the one that answers). A server with no way to GitHub at all can still run ePHEM: see [ePHEM Custom Modules](#ephem-custom-modules)
 
 > **No domain?** Fine for testing and local use. A server runs on `http://YOUR_IP` behind nginx, or on `http://YOUR_IP:8069` with the direct option (see [Mode 1](#mode-1--server-deploy)); demo and developer installs run on `http://localhost:8069`. You can add a domain later.
 
@@ -321,7 +322,7 @@ With the database on another server, setup asks:
 | `DB_HOST_IP` | the address of that name, when no DNS knows it (a name made up for the certificate); empty otherwise |
 | `DB_PORT` | 5432 unless that server uses another |
 | `DB_ROLE` | the role ePHEM logs in with there |
-| `DB_PASSWORD` | its password there (typed hidden; press Enter and setup makes a strong one for the administrator to set) |
+| `DB_PASSWORD` | its password there (typed hidden; press Enter and setup makes a strong one for the administrator to set). 12 characters or more, from letters, digits and `_ . ~ + = @ % ^ , : / -`; other signs do not survive the files it is kept in, and setup refuses them. The request page says so to the administrator who sets it |
 | `DB_SSLMODE` | how the connection is protected, see below |
 
 **How the connection is protected.** Setup asks, and the first answer is
@@ -374,8 +375,12 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
 The name can be made up, as here (setup asks for the server's address next
 to it), or the certificate can be issued to the address
 (`subjectAltName=IP:10.0.0.5`). Mind its last day: once a checked
-certificate has expired Odoo cannot connect, and the check warns from 30
-days before.
+certificate has expired Odoo cannot connect at all. ePHEM watches that day
+itself. From 30 days before, the first screen of `bash manage.sh` shows a
+warning, the nightly backup writes one into its log, and the check says it;
+the status screen (v) shows the days left at any time. A certificate
+renewed by the same authority needs nothing on the ePHEM server; a new self
+signed one is given to setup again (`bash setup.sh`, with its file).
 
 **2** is for a server that has TLS on but whose certificate file you cannot
 get. **3** is for two servers alone on a network (a direct cable, a private
@@ -963,6 +968,24 @@ The ePHEM custom modules live in a private repository.
 **For server deploy and demo (modes 1 & 2):** The setup script generates a machine-specific deploy key and displays it at the end of the first run. Email it to **`ephem@pheoc.com`** with your country/server name in the subject. Once the team grants access, run `bash scripts/clone-addons.sh`: it downloads the modules and restarts Odoo, and asks no questions. (Running `bash setup.sh` again does the same download, after all of its questions.) Run before access is granted, it changes nothing and shows the key again.
 
 **For developers (mode 3):** You need collaborator access on `borse/ePHEM`. Request this from the ePHEM team before running setup. Once granted, the script clones using your personal SSH key.
+
+**A network that lets nothing out on port 22.** The modules are downloaded
+over SSH. Where port 22 to `github.com` is closed, setup and
+`scripts/clone-addons.sh` go through GitHub's port 443 instead
+(`ssh.github.com`), by themselves, and say so in one line. GitHub's host
+keys are accepted on either way only when they match the fingerprints
+GitHub publishes. There is nothing to configure. A server keeps the way it
+uses for as long as that way answers, and is switched to the other one when
+it stops (by setup, and by a fetch or a pull in `bash manage.sh`).
+
+**No way out to GitHub at all.** The modules can be put into
+`addons/ePHEM-core` as files, by hand (from an archive, a USB stick, a file
+transfer). Setup leaves a folder that holds files and is not a git clone
+exactly as it is: it downloads nothing over it and deletes nothing in it.
+`bash manage.sh` lists it as "not a git clone", and module updates (`u`)
+work on what is in it: replace the files with the new version, then
+update, and the modules that changed are updated. To have the modules from
+GitHub after all: move that folder away, then `bash scripts/clone-addons.sh`.
 
 > **While waiting for access**, ePHEM runs with standard Odoo modules. You can create databases, configure users, and explore the interface. ePHEM-specific modules appear in **Apps** after access is granted and `bash scripts/clone-addons.sh` has run. A database made before that needs **Apps → Update Apps List** once (developer mode) to see them.
 
@@ -1606,7 +1629,7 @@ ephem-deploy/
 │   ├── split-certs.sh              ← Split one shared certificate into one per domain
 │   ├── nginx-lib.sh                ← Shared nginx/certificate helpers used by the above
 │   ├── stack-lib.sh                ← Shared mode/instance helpers: EPHEM_MODE, compose files, filestore volumes
-│   ├── ssh-hostkeys-lib.sh         ← Trusts github.com's SSH host keys only when they match GitHub's published fingerprints
+│   ├── ssh-hostkeys-lib.sh         ← Trusts GitHub's SSH host keys only when they match GitHub's published fingerprints; finds the way that answers (port 22, or port 443)
 │   ├── duplicate-db.sh             ← Copy a database (for training environments)
 │   ├── update-modules.sh           ← Update Odoo modules across databases after addon changes
 │   ├── dev-logs.sh                  ← Restart Odoo + follow colored logs (PyCharm run config)
@@ -1615,6 +1638,7 @@ ephem-deploy/
 │   ├── harden-db-role.sh           ← Check/demote the app DB role (run by setup.sh)
 │   ├── external-db.sh              ← Database on another server: check it (and the chat path), print the request page for its administrator
 │   ├── external-db-check.py        ← The check itself, run inside a throwaway Odoo container
+│   ├── db-cert-expiry.py           ← Reads the day that server's certificate ends (for the warning in the menu and in the backup log)
 │   ├── test-external-db.sh         ← Developer machine: tests of the above against a throwaway PostgreSQL with TLS
 │   ├── migrate-db-cluster.sh       ← One-time cluster rebuild for pre-Aug-2026 installs
 │   ├── clone-addons.sh             ← Server and demo: download the ePHEM modules once the deploy key has access, restart Odoo (asks nothing)

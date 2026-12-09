@@ -438,7 +438,12 @@ compute_fingerprints() {
     local src prefix name _mode type hash path dirty
     while IFS= read -r src; do
         [ -d "$src" ] || continue
-        if git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        # A source is a git clone, or a folder of files that were put there by
+        # hand. The second still sits inside a work tree when this checkout
+        # is one (it ignores addons/), but git knows none of its files: it is
+        # read as files, or no module in it would ever be seen.
+        if git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+           && [ -n "$(git -C "$src" ls-files -- . 2>/dev/null | head -1)" ]; then
             prefix=$(git -C "$src" rev-parse --show-prefix 2>/dev/null)
             # Committed content: git's tree hash of each folder, all in one call.
             while read -r _mode type hash name; do

@@ -762,7 +762,10 @@ v2_pull_one() {  # v2_pull_one DIR LABEL: 1 when the pull failed or was cancelle
     if ! v2_net_ready "$dir"; then echo "  Cancelled: $label was not pulled."; return 1; fi
     before=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo "")
     echo -e "  ${CYAN}→${NC} $label: git pull --ff-only   ($(src_branch "$dir"))"
-    if ! run_interruptible git -C "$dir" pull --ff-only; then
+    # One more try when the host has another way that answers (port 443
+    # where a firewall closed port 22 since the clone).
+    if ! run_interruptible git -C "$dir" pull --ff-only \
+       && ! { [ "${V2_NET_CANCELLED:-0}" != 1 ] && deploy_route_repair "$dir" && run_interruptible git -C "$dir" pull --ff-only; }; then
         echo -e "  ${RED}✗${NC} $label: pull failed (diverged, local changes in the way, or no access)."
         return 1
     fi
@@ -872,7 +875,10 @@ v2_fetch_all() {  # v2_fetch_all [INSTANCE]: everything, or one instance's repos
         [ -n "${V2_INST[$i]}" ] && label="odca${V2_INST[$i]}/$label"
         if ! v2_net_ready "${V2_DIR[$i]}"; then v2_cancel "Cancelled: nothing more was fetched."; return 0; fi
         echo -e "  ${CYAN}→${NC} $label: git fetch"
-        if ! v2_fetch_one "${V2_DIR[$i]}"; then
+        # One more try when the host has another way that answers (port 443
+        # where a firewall closed port 22 since the clone).
+        if ! v2_fetch_one "${V2_DIR[$i]}" \
+           && ! { [ "${V2_NET_CANCELLED:-0}" != 1 ] && deploy_route_repair "${V2_DIR[$i]}" && v2_fetch_one "${V2_DIR[$i]}"; }; then
             echo -e "  ${RED}✗${NC} $label: fetch failed (see above, or no access)."
             bad=1
         fi
@@ -885,7 +891,8 @@ v2_fetch_repo() {  # v2_fetch_repo DIR LABEL
     V2_NET_CANCELLED=0
     if ! v2_net_ready "$1"; then v2_cancel; return 0; fi
     echo -e "  ${CYAN}→${NC} $2: git fetch"
-    if v2_fetch_one "$1"; then
+    if v2_fetch_one "$1" \
+       || { [ "${V2_NET_CANCELLED:-0}" != 1 ] && deploy_route_repair "$1" && v2_fetch_one "$1"; }; then
         V2_NOTICE="Fetched $2."; V2_NO_PAUSE=1
     else
         echo -e "  ${RED}✗${NC} $2: fetch failed (see above, or no access)."
@@ -1776,6 +1783,32 @@ v2_scripts_check() {
     return 0
 }
 
+# ── The database server's certificate ─────────
+# Its end is kept in a file (db_cert_refresh, scripts/stack-lib.sh). Like the
+# check above: the file is brought up to date in the background, and the line
+# on the first screen reads the file only. Once a day while there is time
+# left; at every start of the menu while the warning shows, so that it goes
+# away soon after the certificate was renewed.
+v2_dbcert_check() {
+    local now
+    db_cert_tracked || return 0
+    now=$(date +%s)
+    if [ -z "$(db_cert_warning)" ] && [ $(( now - $(v2_mtime "$V2_ROOT/$DB_CERT_STAMP") )) -lt 86400 ]; then return 0; fi
+    ( db_cert_refresh ) </dev/null >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+    return 0
+}
+
+v2_dbcert_notice() {
+    local text mark="${YELLOW}!${NC}" first=1 line
+    text=$(db_cert_warning); [ -n "$text" ] || return 0
+    [ "$(db_cert_days)" -ge 0 ] || mark="${RED}✗${NC}"
+    echo ""
+    while IFS= read -r line; do
+        if [ "$first" = 1 ]; then echo -e "  $mark $line"; first=0; else echo "     $line"; fi
+    done <<< "$text"
+}
+
 v2_scripts_notice() {
     local behind theirs mine
     [ -d "$V2_ROOT/.git" ] || return 0
@@ -2096,7 +2129,7 @@ v2_containers_table() {
 }
 
 v2_status_body() {
-    local dbs snap left access
+    local dbs snap left access cert
     if [ "$EPHEM_MODE" = dev-multi ]; then
         v2_instance_table
     else
@@ -2116,6 +2149,11 @@ v2_status_body() {
     [ "$EPHEM_MODE" = dev-multi ] || v2_t_add "Odoo" "$(v2_state_cell "$(v2_state "$ODOO_CTN")")"
     if db_external; then
         v2_t_add "Postgres" "$(v2_state_cell "$(db_state)")  $(db_where_text)"
+        # This screen asks the other server anyway: its certificate's end too,
+        # on a row of its own (the row above is as wide as a terminal already).
+        db_cert_refresh
+        cert=$(db_cert_status_text)
+        if [ -n "$cert" ]; then v2_t_add "Its certificate" "$cert"; fi
     else
         v2_t_add "Postgres" "$(v2_state_cell "$(v2_state ephem-db)")"
     fi
@@ -2311,6 +2349,7 @@ v2_run_verb() {  # v2_run_verb VERB: 1 when not a Run action on this home screen
 v2_home() {
     [ "$EPHEM_MODE" = dev-multi ] || v2_layout_offer
     v2_scripts_check
+    v2_dbcert_check
     while true; do
         v2_load_tree
         v2_home_title
@@ -2318,6 +2357,7 @@ v2_home() {
         v2_dups_show
         v2_autostart_notice
         v2_scripts_notice
+        v2_dbcert_notice
         v2_home_options
         v2_prompt
         [ -n "$V2_ANS" ] || continue
