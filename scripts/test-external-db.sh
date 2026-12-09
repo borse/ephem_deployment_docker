@@ -13,7 +13,9 @@
 #
 #  2. The check (scripts/external-db-check.py) against a real PostgreSQL with
 #     TLS, standing in for the other server: accepted when everything is
-#     right, and refused for each thing it must refuse: a certificate from
+#     right (a certificate from an authority, from an authority with an
+#     intermediate one, a self signed one; the authority file alone or in a
+#     bundle), and refused for each thing it must refuse: a certificate from
 #     another authority, a certificate for another name, a server without
 #     TLS, a wrong password, an administrator role, a role that cannot create
 #     databases, a pg_hba.conf that lets the role into one database only, and
@@ -37,13 +39,14 @@ PG=ephem-extdb-test-pg
 PLAIN=ephem-extdb-test-plain
 BOUNCER=ephem-extdb-test-bouncer
 SELF=ephem-extdb-test-self
-PG_IP=10.78.0.10; PLAIN_IP=10.78.0.11; BOUNCER_IP=10.78.0.12; SELF_IP=10.78.0.13
+CHAIN=ephem-extdb-test-chain
+PG_IP=10.78.0.10; PLAIN_IP=10.78.0.11; BOUNCER_IP=10.78.0.12; SELF_IP=10.78.0.13; CHAIN_IP=10.78.0.14
 NAME=db.ephem.test
 PW=test_only_0123456789abcdef
 
 T="$(mktemp -d)"
 cleanup() {
-    docker rm -f "$PG" "$PLAIN" "$BOUNCER" "$SELF" >/dev/null 2>&1
+    docker rm -f "$PG" "$PLAIN" "$BOUNCER" "$SELF" "$CHAIN" >/dev/null 2>&1
     docker network rm "$NET" >/dev/null 2>&1
     rm -rf "$T"
 }
@@ -169,6 +172,30 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 400 -subj "/CN=$NAME" -addext "s
     -keyout "$T/self/server.key" -out "$T/self/server.crt" >/dev/null 2>&1
 cp "$T/self/server.crt" "$T/selfca/ca.crt"
 printf 'local    all  all                    trust\nhostssl  all  all  10.78.0.0/24      scram-sha-256\n' > "$T/self/pg_hba.conf"
+# An organisation's authority the way larger ones run it: a root that signs
+# an intermediate authority, which signs the server certificate. The server
+# sends its certificate with the intermediate (server.crt), or alone
+# (leaf.crt, put in place further down). ePHEM is given the root, the root in
+# a bundle with another authority (what a cloud provider hands out), the
+# root with the intermediate, or, wrongly, the intermediate alone.
+mkdir -p "$T/chain" "$T/chain-root" "$T/chain-bundle" "$T/chain-both" "$T/chain-int"
+openssl req -x509 -newkey rsa:2048 -nodes -days 400 -subj "/CN=Organisation root authority" \
+    -keyout "$T/chain/root.key" -out "$T/chain/root.crt" >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -subj "/CN=Organisation intermediate authority" \
+    -keyout "$T/chain/int.key" -out "$T/chain/int.csr" >/dev/null 2>&1
+printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n' > "$T/chain/int.ext"
+openssl x509 -req -in "$T/chain/int.csr" -CA "$T/chain/root.crt" -CAkey "$T/chain/root.key" -CAcreateserial \
+    -days 400 -extfile "$T/chain/int.ext" -out "$T/chain/int.crt" >/dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -subj "/CN=$NAME" -keyout "$T/chain/server.key" -out "$T/chain/server.csr" >/dev/null 2>&1
+printf 'subjectAltName=DNS:%s\n' "$NAME" > "$T/chain/ext"
+openssl x509 -req -in "$T/chain/server.csr" -CA "$T/chain/int.crt" -CAkey "$T/chain/int.key" -CAcreateserial \
+    -days 400 -extfile "$T/chain/ext" -out "$T/chain/leaf.crt" >/dev/null 2>&1
+cat "$T/chain/leaf.crt" "$T/chain/int.crt" > "$T/chain/server.crt"
+cp "$T/self/pg_hba.conf" "$T/chain/pg_hba.conf"
+cp "$T/chain/root.crt" "$T/chain-root/ca.crt"
+cat "$T/other/ca.crt" "$T/chain/root.crt" > "$T/chain-bundle/ca.crt"
+cat "$T/chain/root.crt" "$T/chain/int.crt" > "$T/chain-both/ca.crt"
+cp "$T/chain/int.crt" "$T/chain-int/ca.crt"
 printf '[options]\ndb_sslmode = verify-full\n' > "$T/odoo.conf"
 printf '[options]\nlist_db = False\n' > "$T/odoo-plain.conf"
 printf '[options]\ndb_sslmode = require\n' > "$T/odoo-require.conf"
@@ -210,12 +237,20 @@ docker run -d --name "$SELF" --network "$NET" --ip "$SELF_IP" -e POSTGRES_PASSWO
         && chown postgres /var/lib/postgresql/server.* && chmod 600 /var/lib/postgresql/server.key \
         && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt \
              -c ssl_key_file=/var/lib/postgresql/server.key -c hba_file=/certs/pg_hba.conf' >/dev/null
+docker run -d --name "$CHAIN" --network "$NET" --ip "$CHAIN_IP" -e POSTGRES_PASSWORD="$PW" -v "$T/chain:/certs:ro" \
+    postgres:16-alpine sh -c 'cp /certs/server.crt /certs/server.key /var/lib/postgresql/ \
+        && chown postgres /var/lib/postgresql/server.* && chmod 600 /var/lib/postgresql/server.key \
+        && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/server.crt \
+             -c ssl_key_file=/var/lib/postgresql/server.key -c hba_file=/certs/pg_hba.conf' >/dev/null
 for _ in $(seq 1 40); do
     docker exec "$PG" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 \
         && docker exec "$PLAIN" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 \
-        && docker exec "$SELF" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 && break
+        && docker exec "$SELF" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 \
+        && docker exec "$CHAIN" psql -U postgres -h 127.0.0.1 -qAtc "SELECT 1" >/dev/null 2>&1 && break
     sleep 1
 done
+docker exec "$CHAIN" psql -U postgres -qc "CREATE ROLE ephem_app LOGIN CREATEDB PASSWORD '$PW'" >/dev/null 2>&1 \
+    || bad "could not prepare the test server with an intermediate authority"
 docker exec "$SELF" psql -U postgres -qc "CREATE ROLE ephem_app LOGIN CREATEDB PASSWORD '$PW'" >/dev/null 2>&1 \
     || bad "could not prepare the self signed test server"
 docker exec "$PLAIN" psql -U postgres -qc "CREATE ROLE ephem_app LOGIN CREATEDB PASSWORD '$PW'" >/dev/null 2>&1 \
@@ -263,6 +298,25 @@ expect "a self signed certificate that is not the file ePHEM was given: refused"
 check -e HOST="$PG_IP"
 expect "connecting by address, to a certificate issued to that address: accepted" 0 \
     "certificate issued to $PG_IP" "fit for ePHEM"
+
+TARGET_IP="$CHAIN_IP" CA_DIR="$T/chain-root" check
+expect "an authority with an intermediate one, ePHEM given the root: accepted" 0 \
+    "certificate signed by db-client/ca.crt" "live updates work" "a database can be created" "fit for ePHEM"
+TARGET_IP="$CHAIN_IP" CA_DIR="$T/chain-bundle" check
+expect "the root in a bundle with another authority (a provider's file): accepted" 0 \
+    "certificate signed by db-client/ca.crt" "a database can be created" "fit for ePHEM"
+TARGET_IP="$CHAIN_IP" CA_DIR="$T/chain-int" check
+expect "ePHEM given the intermediate without the root: refused" 10 "is not signed by db-client/ca.crt"
+# The same server, now sending its own certificate without the intermediate.
+docker exec "$CHAIN" sh -c 'cat /certs/leaf.crt > /var/lib/postgresql/server.crt' \
+    && docker exec "$CHAIN" psql -U postgres -qAtc "SELECT pg_reload_conf()" >/dev/null 2>&1 \
+    || bad "could not make the test server send its certificate alone"
+sleep 1
+TARGET_IP="$CHAIN_IP" CA_DIR="$T/chain-both" check
+expect "a server that does not send the intermediate, root and intermediate in the file: accepted" 0 \
+    "certificate signed by db-client/ca.crt" "a database can be created" "fit for ePHEM"
+TARGET_IP="$CHAIN_IP" CA_DIR="$T/chain-root" check
+expect "a server that does not send the intermediate, the root alone in the file: refused" 10 "is not signed by db-client/ca.crt"
 
 CA_DIR="$T/wrongca" check
 expect "a certificate signed by another authority: refused" 10 "is not signed by db-client/ca.crt"
