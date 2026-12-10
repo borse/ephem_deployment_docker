@@ -128,8 +128,9 @@ What it delivers:
    it dumps anything. Until now a refused key showed only at the encryption
    step, after every dump was made, night after night. It matters more
    today: age has a post-quantum kind of key (`age1pq1...`) that Ubuntu's
-   own age package refuses. With a newer age placed in `/usr/local/bin` the
-   scripts use it, from cron too, and backups can be post-quantum.
+   own age package refuses, and from age 1.4 on `age-keygen` makes that
+   kind unless told otherwise. With a newer age placed in `/usr/local/bin`
+   the scripts use it, from cron too, and backups can be post-quantum.
 
 Full description: README → Where the database is, ePHEM Custom Modules
 for 13 and 14, A certificate of your own for 18, Backups ("A post-quantum

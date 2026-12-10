@@ -1379,15 +1379,26 @@ backup_key_problem() {
         return 1
     fi
     err="$(printf 'x' | "$bin" -r "$key" 2>&1 >/dev/null)" && return 0
-    if age_key_is_pq "$key"; then
+    if age_key_is_pq "$key" && ! age_opens_pq "$bin"; then
         echo "BACKUP_AGE_RECIPIENT holds a post-quantum key (age1pq1...), and the age on this"
         echo "server ($(age_version "$bin"), $bin) is too old for it: such a key needs age 1.3 or later."
         echo "Ubuntu's own package is older. README, Backups, \"A post-quantum key\" says what to do."
     else
-        echo "age does not take the key in BACKUP_AGE_RECIPIENT: $(printf '%s\n' "$err" | head -n1 | sed 's/^age: error: //' | tr -cd '[:print:]' | cut -c1-160)"
-        echo "It is the one line starting with age1 that age-keygen printed: whole, with nothing around it."
+        echo "age does not take the key in BACKUP_AGE_RECIPIENT: $(age_reason "$err")"
+        if age_key_is_pq "$key"; then
+            echo "A post-quantum key is one line of about 2000 characters: was it cut short when pasted?"
+        else
+            echo "It is the one line starting with age1 that age-keygen printed: whole, with nothing around it."
+        fi
     fi
     return 1
+}
+# What age said, for a person: its error line (not a warning before it),
+# without its prefix, and without the key it repeats (2000 characters long
+# when it is a post-quantum one).
+age_reason() {  # age_reason STDERR-TEXT
+    { printf '%s\n' "$1" | grep -m1 '^age: error: ' || printf '%s\n' "$1" | head -n1; } \
+        | sed -e 's/^age: error: //' -e 's/ "age1[a-z0-9]*"//' | tr -cd '[:print:]' | cut -c1-160
 }
 
 # One tar.gz of every filestore this checkout owns, to stdout: one directory

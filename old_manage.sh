@@ -515,7 +515,7 @@ age_unpack() {  # age_unpack AGEFILE
     chmod 700 "$AGE_STAGE"
     echo -e "  ${CYAN}→${NC} Decrypting $(basename "$F")"
     if ! "$AGE" -d -i "$KEY" "$F" 2>"$AGE_STAGE/.age-says" | tar -x -C "$AGE_STAGE" 2>/dev/null; then
-        why="$(head -n1 "$AGE_STAGE/.age-says" 2>/dev/null | sed 's/^age: error: //' | tr -cd '[:print:]' | cut -c1-160)"
+        why="$(age_reason "$(cat "$AGE_STAGE/.age-says" 2>/dev/null)")"
         rm -f "$AGE_STAGE/.age-says"
         echo -e "  ${RED}✗${NC} Decryption failed — wrong key, or the file is damaged."
         [ -n "$why" ] && echo "     age says: $why"

@@ -15,8 +15,10 @@
 #       backups, including whoever stores the off-site copies.
 #       A post-quantum key (age1pq1..., one very long line) works the same
 #       way but needs age 1.3 or later on this server, newer than Ubuntu's
-#       package: README, Backups, "A post-quantum key". This script tries
-#       the key before it dumps anything and says so when age refuses it.
+#       package: README, Backups, "A post-quantum key". age-keygen makes
+#       that kind by itself from age 1.4 on (a classic one there:
+#       age-keygen -pq=false). This script tries the key before it dumps
+#       anything and says so when age refuses it.
 #
 #   BACKUP_PING_URL=https://hc-ping.com/<uuid>
 #       Pinged only after a fully successful backup (healthchecks.io,

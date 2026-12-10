@@ -1399,6 +1399,13 @@ age-keygen -o ephem-backup-key.txt        # keep this private key file in a vaul
 From then on each run produces a single encrypted `backups/TIMESTAMP.tar.age`
 instead of plain files, and any failed run cleans up after itself.
 
+Look at the key before you paste it. Which kind `age-keygen` makes depends
+on the age of your admin machine (`age --version`): up to 1.3 a classic key
+(`age1...`, one short line), from 1.4 on a post-quantum one (`age1pq1...`,
+one very long line), and the age Ubuntu installs on the server refuses the
+second kind. Either read the next paragraph, or make a classic key on
+purpose: `age-keygen -pq=false -o ephem-backup-key.txt` (age 1.4 or later).
+
 **A post-quantum key.** age has two kinds of keys. The classic kind
 (`age1...`, one short line) works with the age Ubuntu installs. A backup
 encrypted to it is closed today, but somebody who kept a copy could open it
@@ -1408,6 +1415,7 @@ line of about 2000 characters) closes that too:
 ```bash
 # On your ADMIN machine, with age 1.3 or later (check: age --version):
 age-keygen -pq -o ephem-backup-key.txt     # keep this private key file in a vault
+                                           # (from age 1.4 on, -pq is what age-keygen does anyway)
 age-keygen -y ephem-backup-key.txt         # prints the public key again: one very long line
 ```
 
@@ -1426,9 +1434,13 @@ Before you do:
   then `c`) says the same, before the night does.
 - **Keep the old private key.** Backups made before the change open only
   with it. A backup cannot be encrypted to both kinds of key at once.
-- From its version 1.4 on, `age-keygen` makes the post-quantum kind without
-  being asked (its release notes say so). A key that starts with `age1pq1`
-  is one, whatever command made it.
+- A key that starts with `age1pq1` is a post-quantum one, whatever command
+  made it. Files of the two kinds open across versions: what age 1.4 wrote
+  to a classic key opens with an old age, and what 1.3 wrote to a
+  post-quantum key opens with 1.4.
+- An age 1.4 or later on the server writes one warning line into the backup
+  log each night while the key is a classic one ("could be decrypted by a
+  future quantum computer"). The backup is made all the same.
 
 **Know when backups stop working.** Create a free check at
 [healthchecks.io](https://healthchecks.io) (or your own Uptime Kuma) and set
