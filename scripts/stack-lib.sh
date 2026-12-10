@@ -1594,6 +1594,202 @@ list_dbs() {
         </dev/null 2>/dev/null | tr -d '\r'
 }
 
+# ── Sign-in to a database ─────────────────────
+# What nothing shows until somebody tries it: a login that opens with a
+# password everybody knows (a database made by hand, or restored from a
+# developer's machine, still has admin with the password admin), no rule for
+# new passwords, administrators who sign in with a password alone. Asked of
+# the database itself. Nothing here changes anything but db_new_passwords.
+WEAK_LOGIN_MAX=60      # users tried in one database, administrators first
+
+# One answer of one database, as text (empty when it could not be asked).
+_db_ask() {  # _db_ask DB SQL
+    db_exec psql -U "$DB_USER" -d "$1" -At -c "$2" </dev/null 2>/dev/null | tr -d '\r'
+}
+
+# An Odoo database, or something else that lives under ePHEM's role?
+db_is_odoo() {  # db_is_odoo DB
+    [ "$(_db_ask "$1" "SELECT to_regclass('public.res_users') IS NOT NULL")" = t ]
+}
+
+# SQL that is true for a user u who is an administrator (the group Settings);
+# "false" for a database whose tables are not laid out the way Odoo 18 does.
+_db_admin_sql() {  # _db_admin_sql DB
+    if [ "$(_db_ask "$1" "SELECT to_regclass('public.res_groups_users_rel') IS NOT NULL")" = t ]; then
+        printf '%s' "EXISTS (SELECT 1 FROM res_groups_users_rel r JOIN ir_model_data d ON d.res_id = r.gid AND d.model = 'res.groups' AND d.module = 'base' AND d.name = 'group_system' WHERE r.uid = u.id)"
+    else
+        printf 'false'
+    fi
+}
+
+# The logins that open with a password everybody knows, the way
+# scripts/weak-logins.py prints them: "open<TAB>login<TAB>password<TAB>t|f"
+# (t: an administrator), then "tested<TAB>N<TAB>TOTAL<TAB>UNREADABLE". Only
+# the users who work in the application are tried (not portal users), and
+# only the ones who have a password. The stored passwords go from psql to
+# python3 in the Odoo container through a pipe: never into a variable, a
+# file or a command line. Returns 1, printing nothing, when the database or
+# the Odoo image could not be asked.
+db_weak_logins() {  # db_weak_logins DB
+    local db="$1" svc="${ODOO_SVC:-odoo}" code sql found
+    code="$(cat "$EPHEM_ROOT/scripts/weak-logins.py" 2>/dev/null)"
+    [ -n "$code" ] || return 1
+    sql="SELECT u.login, $(_db_admin_sql "$db") AS adm, count(*) OVER (), u.password
+           FROM res_users u
+          WHERE u.active AND COALESCE(u.share, false) = false AND COALESCE(u.password, '') <> ''
+          ORDER BY adm DESC, u.id LIMIT $WEAK_LOGIN_MAX"
+    # What comes back holds logins and the known words that opened them, no
+    # stored password: that may sit in a variable.
+    found="$(
+        set -o pipefail
+        if [ "$(svc_state "$svc")" = running ]; then
+            db_exec psql -U "$DB_USER" -d "$db" -At -F $'\037' -c "$sql" </dev/null 2>/dev/null \
+                | compose exec -T "$svc" python3 -I -c "$code" 2>/dev/null
+        else
+            db_exec psql -U "$DB_USER" -d "$db" -At -F $'\037' -c "$sql" </dev/null 2>/dev/null \
+                | compose run --rm -T --no-deps --entrypoint python3 "$svc" -I -c "$code" 2>/dev/null
+        fi
+    )" || return 1
+    [ -n "$found" ] || return 1
+    printf '%s\n' "$found" | tr -d '\r'
+}
+
+# For the Security check and for a restore, the lines about one database:
+# "TAG<TAB>text". TAG is ok, warn, bad or note; "more" is a second line of
+# the one above; "open<TAB>login<TAB>password<TAB>t|f" is one login found
+# open, for the caller to list and to offer to close.
+db_signin_logins() {  # db_signin_logins DB
+    local db="$1" out tested=0 total=0 unread=0 n rest=""
+    if ! out="$(db_weak_logins "$db")" || [ -z "$out" ]; then
+        printf 'note\t%s: the passwords everybody knows could not be tried (the database or the Odoo image did not answer)\n' "$db"
+        return 0
+    fi
+    IFS=$'\t' read -r _ tested total unread <<< "$(printf '%s\n' "$out" | grep '^tested' | tail -n1)"
+    tested="${tested:-0}"; total="${total:-0}"; unread="${unread:-0}"
+    n="$(printf '%s\n' "$out" | grep -c '^open' || true)"
+    [ "$total" -gt $((tested + unread)) ] 2>/dev/null \
+        && rest=" (the first $((tested + unread)) of $total were tried, administrators first)"
+    if [ "$n" -gt 0 ]; then
+        if [ "$n" -eq 1 ]; then
+            printf 'bad\t%s: 1 login opens with a password everybody knows%s:\n' "$db" "$rest"
+        else
+            printf 'bad\t%s: %s logins open with a password everybody knows%s:\n' "$db" "$n" "$rest"
+        fi
+        printf '%s\n' "$out" | grep '^open'
+    elif [ "$tested" -eq 0 ] && [ "$unread" -eq 0 ]; then
+        printf 'note\t%s: no user of it signs in with a password\n' "$db"
+    elif [ "$tested" -eq 1 ]; then
+        printf 'ok\t%s: its one user does not open with a password everybody knows%s\n' "$db" "$rest"
+    else
+        printf 'ok\t%s: none of its %s users opens with a password everybody knows%s\n' "$db" "$tested" "$rest"
+    fi
+    [ "$unread" -gt 0 ] && printf 'more\t%s more could not be tried: their passwords are stored the way Odoo kept them before version 12\n' "$unread"
+    return 0
+}
+
+db_signin_rules() {  # db_signin_rules DB
+    local db="$1" facts pol_state="" pol_min="" tfa_state="" tfa_force="" tfa_policy="" line
+    local admins=0 alone=0 names="" more=0
+    facts="$(db_exec psql -U "$DB_USER" -d "$db" -At \
+        -c "SELECT 'pol|' || COALESCE((SELECT state FROM ir_module_module WHERE name = 'auth_password_policy'), 'absent') || '|' || COALESCE((SELECT value FROM ir_config_parameter WHERE key = 'auth_password_policy.minlength'), '')" \
+        -c "SELECT 'tfa|' || COALESCE((SELECT state FROM ir_module_module WHERE name = 'auth_totp'), 'absent') || '|' || COALESCE((SELECT state FROM ir_module_module WHERE name = 'auth_totp_mail_enforce'), 'absent') || '|' || COALESCE((SELECT value FROM ir_config_parameter WHERE key = 'auth_totp.policy'), '')" \
+        -c "SELECT 'adm|' || (CASE WHEN COALESCE(u.totp_secret, '') <> '' THEN 'y' ELSE 'n' END) || '|' || u.login FROM res_users u WHERE u.active AND COALESCE(u.share, false) = false AND $(_db_admin_sql "$db") ORDER BY u.id" \
+        </dev/null 2>/dev/null | tr -d '\r')"
+    while IFS= read -r line; do
+        case "$line" in
+            pol\|*) IFS='|' read -r _ pol_state pol_min <<< "$line" ;;
+            tfa\|*) IFS='|' read -r _ tfa_state tfa_force tfa_policy <<< "$line" ;;
+            adm\|y\|*) admins=$((admins + 1)) ;;
+            adm\|n\|*) admins=$((admins + 1)); alone=$((alone + 1))
+                       if [ "$alone" -le 5 ]; then names="${names:+$names, }${line#adm|n|}"; else more=$((more + 1)); fi ;;
+        esac
+    done <<< "$facts"
+    if [ -z "$pol_state" ]; then
+        printf 'note\t%s: its settings for passwords and two-factor sign-in could not be read\n' "$db"
+        return 0
+    fi
+
+    # The rule for new passwords.
+    case "$pol_min" in ''|*[!0-9]*) pol_min=0 ;; esac
+    if [ "$pol_state" != installed ]; then
+        printf 'warn\t%s: no rule for new passwords: a user may choose 1234 (the module Password Policy is not installed)\n' "$db"
+        printf 'more\tInstall it and ask for 12 characters or more: HARDENING.md, section 5\n'
+    elif [ "$pol_min" -ge 12 ]; then
+        printf 'ok\t%s: a new password needs %s characters or more\n' "$db" "$pol_min"
+    else
+        if [ "$pol_min" -eq 0 ]; then
+            printf 'warn\t%s: a new password may be of any length\n' "$db"
+        else
+            printf 'warn\t%s: a new password needs only %s characters\n' "$db" "$pol_min"
+        fi
+        printf 'more\tAsk for 12 or more: Settings, General Settings, Permissions, Minimum Password Length\n'
+    fi
+
+    # The second factor. Asked of everybody by a setting, or else looked at
+    # for the administrators one by one.
+    if [ "$tfa_state" != installed ]; then
+        printf 'warn\t%s: two-factor sign-in is not available (the module auth_totp is not installed)\n' "$db"
+    elif [ "$tfa_force" = installed ] && [ "$tfa_policy" = all_required ]; then
+        printf 'ok\t%s: every user needs a second factor to sign in (a code by email for those without an app)\n' "$db"
+    elif [ "$tfa_force" = installed ] && [ "$tfa_policy" = employee_required ]; then
+        printf 'ok\t%s: every user who works in the application needs a second factor to sign in (a code by email for those without an app)\n' "$db"
+    elif [ "$admins" -eq 0 ]; then
+        printf 'note\t%s: its administrators could not be listed, so two-factor sign-in was not looked at\n' "$db"
+    elif [ "$alone" -eq 0 ]; then
+        if [ "$admins" -eq 1 ]; then
+            printf 'ok\t%s: its administrator signs in with a second factor\n' "$db"
+        else
+            printf 'ok\t%s: all %s administrators sign in with a second factor\n' "$db" "$admins"
+        fi
+    else
+        [ "$more" -gt 0 ] && names="$names and $more more"
+        if [ "$admins" -eq 1 ]; then
+            printf 'warn\t%s: its administrator signs in with a password alone: %s\n' "$db" "$names"
+        else
+            printf 'warn\t%s: %s of %s administrators sign in with a password alone: %s\n' "$db" "$alone" "$admins" "$names"
+        fi
+        printf 'more\tTo turn it on: Preferences (in the menu under the user'"'"'s name), Account Security, Two-factor authentication\n'
+        printf 'more\tTo ask it of everybody at once: HARDENING.md, section 5\n'
+    fi
+    return 0
+}
+
+# A random password for each of these logins, set through the Odoo shell:
+# the statements go in on stdin, never on a command line, and the logins as
+# hex so that none of them can be read as code. Prints "login<TAB>password"
+# for each login that got one. Whoever is signed in with one of them is
+# signed out (Odoo ties a session to the password it was opened with).
+db_new_passwords() {  # db_new_passwords DB LOGIN...
+    local db="$1" svc="${ODOO_SVC:-odoo}" login pw said i
+    local -a logins=() pws=() hexes=()
+    shift
+    for login in "$@"; do
+        pw="$(openssl rand -hex 12 2>/dev/null || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        [ "${#pw}" -ge 24 ] || return 1
+        logins+=("$login"); pws+=("$pw")
+        hexes+=("$(printf '%s' "$login" | od -An -v -tx1 | tr -d ' \n')")
+    done
+    [ "${#logins[@]}" -gt 0 ] || return 0
+    said="$({
+        echo "given = []"
+        echo "def give(h, p):"
+        echo "    u = env['res.users'].with_context(active_test=False).search([('login', '=', bytes.fromhex(h).decode())])"
+        echo "    if len(u) == 1:"
+        echo "        u.password = p"
+        echo "        given.append(h)"
+        echo ""
+        for i in "${!logins[@]}"; do echo "give('${hexes[$i]}', '${pws[$i]}')"; done
+        echo "env.cr.commit()"
+        echo "print('ephem-given ' + ' '.join(given))"
+    } | compose run --rm -T --no-deps "$svc" odoo shell -d "$db" --no-http 2>/dev/null | tr -d '\r' | grep '^ephem-given' | tail -n1)"
+    [ -n "$said" ] || return 1
+    for i in "${!logins[@]}"; do
+        case " ${said#ephem-given} " in
+            *" ${hexes[$i]} "*) printf '%s\t%s\n' "${logins[$i]}" "${pws[$i]}" ;;
+        esac
+    done
+}
+
 # The ERROR lines of a restore log that are real. Two kinds are not:
 #  - one line when a dump written by a newer pg_dump is loaded into an older
 #    server: the dump sets transaction_timeout, which only PostgreSQL 17 and

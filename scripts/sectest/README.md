@@ -1,6 +1,6 @@
 # Security test of a production setup
 
-Three things live here.
+Four things live here.
 
 ## 1. `probe.py`: ask a real server from outside
 
@@ -184,3 +184,25 @@ What to try, each of which was run in December 2026:
   neither listed nor dumped
 - `docker restart pentest-srv` (mount `/proc/version` again): the stack and
   the chat come back by themselves
+
+## 4. Sign-in to the databases
+
+About three minutes, on the developer machine, in throwaway containers:
+
+```bash
+bash scripts/test-signin.sh
+EPHEM_TEST_IMAGE=borrs/ephem:1.0.6 bash scripts/test-signin.sh   # a given app image
+```
+
+It makes a real Odoo database the way one is made by hand (`admin` keeps
+the password `admin`), adds users with and without a weak password, and
+expects the restore and the Security check to find exactly the weak ones,
+Odoo itself to agree, a random password to close each of them, and the
+lines about the minimum password length and the second factor to follow
+the settings.
+
+On the rig, what to try by hand: make a database with the `odoo` command,
+sign in from the attacker with `admin` and `admin` (it works), take a
+snapshot, delete the database and restore it from the menu; at the new
+question press Enter; `admin` and `admin` is refused from the attacker and
+the password shown on the screen opens.

@@ -131,12 +131,23 @@ What it delivers:
    own age package refuses, and from age 1.4 on `age-keygen` makes that
    kind unless told otherwise. With a newer age placed in `/usr/local/bin`
    the scripts use it, from cron too, and backups can be post-quantum.
+21. **A login that opens with a password everybody knows is found.** A
+   database restored from a developer's machine, or made by hand, still has
+   the login it started with: `admin`, password `admin`. On a server
+   people reach from outside, whoever tries it is an administrator, and
+   nothing said so. Restore (`bash manage.sh`, `d`, then `r`) now tries
+   such passwords on the users of what it has just restored and offers a
+   random password for each login that opens. The Security check (`v`,
+   then `c`) does the same for every database, and says for each one
+   whether new passwords have a minimum length and which administrators
+   sign in without a second factor. Run it once after this update.
 
 Full description: README → Where the database is, ePHEM Custom Modules
 for 13 and 14, A certificate of your own for 18, Backups ("A post-quantum
-key") for 20. For the administrator of the database server: HARDENING.md,
-section 5d. What post-quantum covers on a server and what it does not:
-HARDENING.md, section 5f.
+key") for 20 and ("The logins come with it") for 21. For the
+administrator of the database server: HARDENING.md, section 5d. What
+post-quantum covers on a server and what it does not: HARDENING.md,
+section 5f. Sign-in to the databases: HARDENING.md, section 5.
 
 ## Steps (run on each server)
 
@@ -207,6 +218,11 @@ grep '^ssl_ecdh_curve' nginx/active.conf
 # the key in .env. The age this server has (a post-quantum key needs 1.3
 # or later; a newer one put in by hand is in /usr/local/bin):
 age --version; ls -l /usr/local/bin/age 2>/dev/null
+
+# Sign-in (21): the Security check above has a part "Sign-in to the
+# databases". Expect no ✗ there. A ✗ names a login that opens with a
+# password everybody knows: answer y to give it a random one. It takes
+# some seconds for each database.
 ```
 
 Then open ePHEM in two browsers as two users and send a chat message from

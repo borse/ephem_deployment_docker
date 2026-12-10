@@ -1333,6 +1333,14 @@ servers, payment credentials — exactly like choosing "this database is a move"
 in Odoo's own restore dialog. If the source server still runs that tenant,
 shut it down first, or both will act as the same database.
 
+**The logins come with it.** A database from a developer's machine often
+still has `admin` with the password `admin`. On a server, restore tries
+the passwords everybody knows on the users of what it has just restored
+(the login itself, `admin`, and a few more for administrators), lists the
+logins that open, and offers a random password for each, shown once. The
+Security check (`v`, then `c`) does the same for every database whenever
+you run it.
+
 **Migrating a tenant between servers:** copy the snapshot folder to the new
 server. Land it in `backups/` and it shows up in the Restore list on its own;
 put it anywhere else and paste its path at the same prompt. That prompt also
@@ -1805,6 +1813,8 @@ ephem-deploy/
 │   ├── backup.sh                   ← Backup databases and filestore (age-encrypted)
 │   ├── vm-snapshot.sh              ← Snapshot a tenant off a classic (non-Docker) Odoo VM
 │   ├── harden-db-role.sh           ← Check/demote the app DB role (run by setup.sh)
+│   ├── weak-logins.py              ← Restore and Security check: tries the passwords everybody knows on a database's users (runs inside the Odoo container)
+│   ├── test-signin.sh              ← Developer machine: tests of the above against a real Odoo database in throwaway containers
 │   ├── external-db.sh              ← Database on another server: check it (and the chat path), print the request page for its administrator
 │   ├── external-db-check.py        ← The check itself, run inside a throwaway Odoo container
 │   ├── db-cert-expiry.py           ← Reads the day that server's certificate ends (for the warning in the menu and in the backup log)
@@ -1869,6 +1879,12 @@ ephem-deploy/
   `NGINX_RPC_ALLOW`), never in `nginx/active.conf`, which is regenerated
 - Login attempts are throttled (POST-only, so normal page loads are never
   limited), and the database manager page is rate-limited separately
+- A login that opens with a password everybody knows (`admin` with the
+  password `admin`, in a database restored from a developer's machine) is
+  looked for by the restore and by the Security check, which offer a
+  random password for it. The check also says, for each database, whether
+  new passwords have a minimum length and which administrators sign in
+  without a second factor (HARDENING.md, section 5)
 - All traffic encrypted with HTTPS (TLS 1.2 and 1.3, forward secrecy and
   AEAD ciphers only), security headers on every response, the login session
   cookie is always `Secure` and `HttpOnly`, Let's Encrypt certificates

@@ -151,10 +151,35 @@ timedatectl    # "NTP service: active" must appear
   nginx only slows it down (30 a minute for one address). Where every user
   signs in through single sign on, turn it off: *Settings → General Settings
   → Permissions → Password Reset*.
+- **No login with a password everybody knows.** A database restored from a
+  developer's machine, or made by hand with the `odoo` command, still has
+  the login it started with: `admin`, password `admin`. Whoever tries it
+  on the sign-in page is an administrator. Restore (`bash manage.sh`, `d`,
+  then `r`) tries such passwords on the users of what it has just restored
+  and offers a random password for each login that opens; a database made
+  from the menu (`d`, then `n`) gets a random one from the start. The
+  Security check does the same for every database, at any time. What is
+  tried: the login itself and `admin` for every user who works in the
+  application, and a few more of the first guesses for administrators.
+  It is not a test of how strong the other passwords are.
 - **Two-factor authentication** for every admin user: *Preferences →
-  Account Security → Enable two-factor authentication*. Make it policy.
-- **Password policy:** install the `auth_password_policy` module and set a
-  minimum length of 12+.
+  Account Security → Two-factor authentication*. Make it policy. To ask it
+  of everybody instead of trusting each one: install the module *2FA by
+  mail* (`auth_totp_mail_enforce`), then *Settings → General Settings →
+  Permissions → Enforce two-factor authentication*. Whoever has no app then
+  gets a code by email at sign-in, so outgoing mail has to work first.
+- **Password policy:** install the module *Password Policy*
+  (`auth_password_policy`), then *Settings → General Settings → Permissions
+  → Minimum Password Length*: 12 or more.
+
+The Security check (`bash manage.sh`, `v`, then `c`) reads these three in
+every database, under "Sign-in to the databases": logins that open with a
+known password (✗, and the offer to give them a random one), the minimum
+length of a new password, and the administrators who sign in with a
+password alone, by name. Why they matter even with nginx in front: a wrong
+password costs an attacker almost nothing. nginx lets one address try 30 a
+minute, and Odoo's own pause after 10 wrong ones is counted by each of its
+workers separately.
 - **Signup stays invitation-only:** *Settings → General Settings →
   Customer Account → "On invitation"*.
 
@@ -381,6 +406,11 @@ bash scripts/proxy-firewall.sh status
 # The database password is not in the process list (expect 0; otherwise
 # run bash setup.sh again, it rewrites odoo.conf)
 ps aux | grep '[o]doo' | grep -c -- --db_password
+
+# No login that opens with a password everybody knows, a minimum length for
+# new passwords, a second factor for the administrators: the part "Sign-in
+# to the databases" of
+bash manage.sh        # v (Status and checks), then c (Security check)
 
 # The app's database role must not be a superuser (expect superuser=f)
 docker compose exec db psql -U odoo -d postgres -c \
