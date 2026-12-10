@@ -113,10 +113,29 @@ What it delivers:
    certificate ends the menu and the nightly backup log say so. Servers
    on Let's Encrypt are not touched, and both kinds can serve different
    domains of one server.
+19. **Post-quantum key exchange for HTTPS.** Somebody who records the
+   traffic to a server today could open it once a quantum computer exists.
+   The nginx on the server now puts the post-quantum key exchange
+   (`X25519MLKEM768`) first: current browsers use it, older ones connect as
+   before. The name is written only when the server's nginx knows it
+   (OpenSSL 3.5 or later). An older nginx would refuse the whole config, so
+   it keeps the line it had, and the Security check says which of the two
+   this server is and how to update nginx. With a proxy on another machine
+   the config ePHEM writes did not need to change: that machine offers the
+   same by itself from OpenSSL 3.5 on (Ubuntu 26.04).
+20. **A backup key the server's age cannot use is found at once.**
+   `scripts/backup.sh` now tries the key in `BACKUP_AGE_RECIPIENT` before
+   it dumps anything. Until now a refused key showed only at the encryption
+   step, after every dump was made, night after night. It matters more
+   today: age has a post-quantum kind of key (`age1pq1...`) that Ubuntu's
+   own age package refuses. With a newer age placed in `/usr/local/bin` the
+   scripts use it, from cron too, and backups can be post-quantum.
 
 Full description: README → Where the database is, ePHEM Custom Modules
-for 13 and 14, and A certificate of your own for 18. For the administrator
-of the database server: HARDENING.md, section 5d.
+for 13 and 14, A certificate of your own for 18, Backups ("A post-quantum
+key") for 20. For the administrator of the database server: HARDENING.md,
+section 5d. What post-quantum covers on a server and what it does not:
+HARDENING.md, section 5f.
 
 ## Steps (run on each server)
 
@@ -141,6 +160,20 @@ Compose 2.24 or later and says so otherwise. A full backup first
 (`bash scripts/backup.sh`) costs nothing, although the originals stay in
 this server's volume whatever happens.
 
+For the post-quantum key exchange (19), on a server whose own nginx serves
+HTTPS, the nginx config has to be written once more:
+
+```bash
+bash setup.sh         # Enter keeps every answer
+```
+
+Setup restarts Odoo (a short interruption) and writes the nginx config
+again, tested first and rolled back if nginx refuses it. Without a setup
+run, any change in `bash manage.sh`, Web access (`w`), `u` or `p`, writes
+it again too, with no interruption. The menu's own update of the app image
+downloads a newer nginx as well, and from now on writes the config again
+by itself when that nginx can do more than the config asks of it.
+
 ## Verify afterwards
 
 ```bash
@@ -163,6 +196,16 @@ grep -A2 '^Host github-ephem-addons' ~/.ssh/config
 # Certificates of your own, if you put any in (a server on Let's Encrypt
 # only: expect "No certificate of your own on this server")
 bash scripts/own-cert.sh list
+
+# Post-quantum key exchange (19): the Security check above has a line
+# "HTTPS key exchange". The line nginx was given (expect X25519MLKEM768
+# first; without it, the Security check says why):
+grep '^ssl_ecdh_curve' nginx/active.conf
+
+# Backups (20): the Security check says whether the server's age can use
+# the key in .env. The age this server has (a post-quantum key needs 1.3
+# or later; a newer one put in by hand is in /usr/local/bin):
+age --version; ls -l /usr/local/bin/age 2>/dev/null
 ```
 
 Then open ePHEM in two browsers as two users and send a chat message from

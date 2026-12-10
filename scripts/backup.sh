@@ -13,6 +13,10 @@
 #       Put the printed public "age1..." key here. Keep the private key
 #       file in a vault, OFF the server — without it nobody can read the
 #       backups, including whoever stores the off-site copies.
+#       A post-quantum key (age1pq1..., one very long line) works the same
+#       way but needs age 1.3 or later on this server, newer than Ubuntu's
+#       package: README, Backups, "A post-quantum key". This script tries
+#       the key before it dumps anything and says so when age refuses it.
 #
 #   BACKUP_PING_URL=https://hc-ping.com/<uuid>
 #       Pinged only after a fully successful backup (healthchecks.io,
@@ -64,11 +68,15 @@ mkdir -p "$BACKUP_DIR"
 echo "[$TIMESTAMP] Starting backup ($(ephem_mode_label)) into $BACKUP_DIR"
 
 if [ -n "$AGE_RECIPIENT" ]; then
-    if ! command -v age >/dev/null 2>&1; then
-        echo "[$TIMESTAMP] FATAL: BACKUP_AGE_RECIPIENT is set but 'age' is not installed." >&2
-        echo "[$TIMESTAMP]        Install it with: sudo apt install -y age" >&2
+    # Before anything is dumped: does this server's age encrypt to that key?
+    # (age missing, a key cut short when pasted, a post-quantum key and an
+    # age too old for it.) Found only at the encryption step, the dumps of a
+    # whole run were made for nothing, every night until somebody looked.
+    if ! WHY="$(backup_key_problem "$AGE_RECIPIENT")"; then
+        printf '%s\n' "$WHY" | sed "1s/^/[$TIMESTAMP] FATAL: /; 2,\$s/^/[$TIMESTAMP]        /" >&2
         exit 1
     fi
+    AGE="$(age_bin)"
     # Stage plaintext in a hidden dir and remove it on EVERY exit path, so
     # a failed run can never strand unencrypted dumps on disk.
     DEST="$BACKUP_DIR/.staging_$TIMESTAMP"
@@ -155,7 +163,7 @@ if [ -n "$AGE_RECIPIENT" ]; then
     # Encrypt the snapshot. Written to a .partial name first so an
     # interrupted run never leaves a truncated file that looks valid.
     OUT="$BACKUP_DIR/${TIMESTAMP}.tar.age"
-    tar -C "$DEST" -cf - . | age -r "$AGE_RECIPIENT" -o "${OUT}.partial"
+    tar -C "$DEST" -cf - . | "$AGE" -r "$AGE_RECIPIENT" -o "${OUT}.partial"
     mv "${OUT}.partial" "$OUT"
     chmod 600 "$OUT"
     rm -rf "$DEST"

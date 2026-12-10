@@ -59,6 +59,18 @@ dc() {
 }
 in_store() { docker run --rm --network none -v "$VOL:/etc/letsencrypt" --entrypoint sh certbot/certbot -c "$1"; }
 
+# The key exchange line of the configs rendered below follows what this
+# machine's nginx:alpine can do, as it does on a server: the question of
+# scripts/nginx-lib.sh, with docker run standing in for docker compose.
+if ( dc() {
+         case "$*" in
+             "ps -aq nginx") ;;
+             "run --rm --no-deps -T --entrypoint sh nginx "*) shift 7; docker run --rm --network none --entrypoint sh nginx:alpine "$@" ;;
+             *) return 1 ;;
+         esac
+     }
+     EPHEM_NGINX_PQ="" nginx_knows_pq ); then export EPHEM_NGINX_PQ=yes; else export EPHEM_NGINX_PQ=no; fi
+
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS + 1)); printf '  \033[0;32m✓\033[0m %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
@@ -343,6 +355,18 @@ if docker run -d --name "$WEB" --network "$NET" --add-host odoo:127.0.0.1 \
     is "x.example.org: verified, the star"                               "$(seen x.example.org)" "0, $(fp wild.crt wild.key chain.crt)"
     got="$(seen le.example.net)"
     [ "${got%%,*}" != 0 ] && [ -n "${got##*, }" ] && ok "le.example.net: its Let's Encrypt stand-in (not from this authority)" || bad "le.example.net: '$got'"
+    # Whose certificate it is changes nothing for the key exchange. A current
+    # client (the curl of the nginx image, which trusts the authority's root
+    # here) is given the post-quantum group with a certificate of your own.
+    if [ "$EPHEM_NGINX_PQ" = yes ]; then
+        docker cp "$F/root.crt" "$WEB:/tmp/root.crt" >/dev/null 2>&1
+        for d in a.example.org x.example.org; do
+            got="$(docker exec -i "$WEB" curl -sv -o /dev/null --cacert /tmp/root.crt --resolve "$d:443:127.0.0.1" "https://$d/" 2>&1)" \
+                && printf '%s\n' "$got" | grep -q 'SSL connection using TLSv1.3.*X25519MLKEM768' \
+                && ok "$d: verified, over the post-quantum key exchange" \
+                || bad "$d over the post-quantum key exchange: $(printf '%s\n' "$got" | grep -i 'SSL connection using\|curl:' | tr -d '\r' | xargs)"
+        done
+    fi
     got="$(seen unknown.example.net)"
     is "a name this server does not serve: no certificate at all" "${got##*, }" ""
     docker rm -f -v "$WEB" >/dev/null 2>&1

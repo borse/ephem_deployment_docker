@@ -484,11 +484,12 @@ restore_sources() {
 # Sets AGE_STAGE (the caller removes it — the unpacked files are plaintext
 # health data), RS_SQL, RS_TAR, RS_DB.
 age_unpack() {  # age_unpack AGEFILE
-    local F="$1" KEY n i pick
+    local F="$1" KEY n i pick AGE why
     local -a DUMPS=()
     RS_SQL=""; RS_TAR=""; RS_DB=""; AGE_STAGE=""
 
-    if ! command -v age >/dev/null 2>&1; then
+    AGE="$(age_bin)"    # the newest one here: scripts/stack-lib.sh
+    if [ -z "$AGE" ]; then
         echo -e "  ${RED}✗${NC} 'age' is not installed on this server — sudo apt install -y age"
         return 1
     fi
@@ -501,15 +502,26 @@ age_unpack() {  # age_unpack AGEFILE
         echo -e "  ${RED}✗${NC} No such key file: $KEY"
         return 1
     fi
+    # A post-quantum key opens only with age 1.3 or later. Said here, in
+    # words: an older age only reports a key file it cannot read.
+    if grep -q '^AGE-SECRET-KEY-PQ-' "$KEY" 2>/dev/null && ! age_opens_pq "$AGE"; then
+        echo -e "  ${RED}✗${NC} That key is a post-quantum one, and the age on this server ($(age_version "$AGE")) is too old to use it:"
+        echo "     it needs age 1.3 or later (README, Backups, \"A post-quantum key\"). Nothing was changed."
+        return 1
+    fi
 
     AGE_STAGE="$BACKUP_DIR/.age_unpack_$$"
     mkdir -p "$AGE_STAGE" || return 1
     chmod 700 "$AGE_STAGE"
     echo -e "  ${CYAN}→${NC} Decrypting $(basename "$F")"
-    if ! age -d -i "$KEY" "$F" | tar -x -C "$AGE_STAGE" 2>/dev/null; then
+    if ! "$AGE" -d -i "$KEY" "$F" 2>"$AGE_STAGE/.age-says" | tar -x -C "$AGE_STAGE" 2>/dev/null; then
+        why="$(head -n1 "$AGE_STAGE/.age-says" 2>/dev/null | sed 's/^age: error: //' | tr -cd '[:print:]' | cut -c1-160)"
+        rm -f "$AGE_STAGE/.age-says"
         echo -e "  ${RED}✗${NC} Decryption failed — wrong key, or the file is damaged."
+        [ -n "$why" ] && echo "     age says: $why"
         return 1
     fi
+    rm -f "$AGE_STAGE/.age-says"
     chmod -R go-rwx "$AGE_STAGE" 2>/dev/null
 
     while IFS= read -r n; do [ -n "$n" ] && DUMPS+=("$n"); done \
@@ -1082,6 +1094,10 @@ menu_update_app() {
     # shellcheck disable=SC2046  # one service name per word (none = every service)
     compose pull $(pull_services) && compose up -d
     nginx_follow_odoo "$before"      # a new image means a new container: nginx re-resolves
+    # The download brings a newer nginx too. Its config is written again
+    # when the key exchange line no longer fits what that nginx can do
+    # (scripts/nginx-lib.sh); a refused config is rolled back there.
+    tls_groups_catch_up || true
     echo ""
     echo "  If this release includes module changes, run menu item 6 next"
     echo "  (update modules across databases). To roll back: re-run this item"
@@ -2169,6 +2185,29 @@ menu_security() {
     local RPC_OPEN; RPC_OPEN=$(rpc_open_domains 2>/dev/null)
     [ -n "$RPC_OPEN" ] && [ "$(server_access)" = nginx ] && \
         echo -e "  ${YELLOW}!${NC} RPC OPEN to everyone on: $RPC_OPEN (per domain, block again via Advanced → 4)"
+    # The key exchange of HTTPS: post-quantum where this server's nginx can
+    # (scripts/nginx-lib.sh). Behind a proxy on another machine that machine
+    # decides; with no HTTPS here there is nothing to say.
+    if [ "$(server_access)" = nginx ] && ssl_is_configured; then
+        local PQ_CAN=no; nginx_knows_pq && PQ_CAN=yes
+        if tls_pq_in_conf && [ "$PQ_CAN" = yes ]; then
+            echo -e "  ${GREEN}✓${NC} HTTPS key exchange: post-quantum ($TLS_GROUP_PQ) for browsers that offer it, X25519 for the others"
+        elif tls_pq_in_conf; then
+            # The config came from a server with a newer nginx, or nginx
+            # was put back to an older image: it cannot load this file.
+            echo -e "  ${RED}✗${NC} The nginx config names a key exchange group ($TLS_GROUP_PQ) that this server's nginx does not know:"
+            echo "     nginx cannot start with it. Run bash setup.sh (it writes the config again, without that group)"
+        elif [ "$PQ_CAN" = yes ]; then
+            echo -e "  ${YELLOW}!${NC} HTTPS key exchange is not post-quantum yet: the nginx config was written before it."
+            echo "     Run bash setup.sh (it writes the config again), or change any nginx setting here"
+        else
+            echo -e "  ${YELLOW}!${NC} HTTPS key exchange is not post-quantum: this server's nginx is too old for it (it needs OpenSSL 3.5)."
+            echo "     Update nginx:  docker compose pull nginx && docker compose up -d --no-deps nginx"
+            echo "     then run bash setup.sh (it writes the config again)"
+        fi
+    elif [ "$(server_access)" = proxy ]; then
+        echo -e "  ${CYAN}→${NC} HTTPS key exchange: decided on the proxy machine. Post-quantum when its OpenSSL is 3.5 or later (there: openssl version)"
+    fi
     [ -n "$DBF" ] \
         && echo -e "  ${GREEN}✓${NC} dbfilter set ($DBF)" \
         || echo -e "  ${YELLOW}!${NC} ODOO_DBFILTER not set — required once you have several databases"
@@ -2176,9 +2215,19 @@ menu_security() {
     { [ -n "$TAG" ] && [ "$TAG" != latest ]; } \
         && echo -e "  ${GREEN}✓${NC} app image pinned (EPHEM_IMAGE_TAG=$TAG)" \
         || echo -e "  ${YELLOW}!${NC} app image not pinned: any download moves this server to the newest release (pin one: Update, then the app image)"
-    [ -n "$(env_get BACKUP_AGE_RECIPIENT)" ] \
-        && echo -e "  ${GREEN}✓${NC} backups are encrypted (BACKUP_AGE_RECIPIENT set)" \
-        || echo -e "  ${YELLOW}!${NC} backups NOT encrypted — set BACKUP_AGE_RECIPIENT (README → Backups)"
+    local BKEY BWHY; BKEY="$(env_get BACKUP_AGE_RECIPIENT)"
+    if [ -z "$BKEY" ]; then
+        echo -e "  ${YELLOW}!${NC} backups NOT encrypted — set BACKUP_AGE_RECIPIENT (README → Backups)"
+    elif ! BWHY="$(backup_key_problem "$BKEY")"; then
+        # The next backup would stop on it: said here, before the night does.
+        echo -e "  ${RED}✗${NC} backups FAIL as set up now: $(printf '%s\n' "$BWHY" | sed -n 1p)"
+        printf '%s\n' "$BWHY" | sed -n '2,$p' | sed 's/^/     /'
+    elif age_key_is_pq "$BKEY"; then
+        echo -e "  ${GREEN}✓${NC} backups are encrypted, to a post-quantum key (BACKUP_AGE_RECIPIENT, age $(age_version))"
+    else
+        echo -e "  ${GREEN}✓${NC} backups are encrypted (BACKUP_AGE_RECIPIENT set)"
+        echo -e "  ${CYAN}→${NC} to a classic key: closed today, not to a quantum computer later (README → Backups, \"A post-quantum key\")"
+    fi
     [ -n "$(env_get BACKUP_PING_URL)" ] \
         && echo -e "  ${GREEN}✓${NC} backup monitoring ping configured" \
         || echo -e "  ${YELLOW}!${NC} no backup monitoring — set BACKUP_PING_URL (README → Backups)"

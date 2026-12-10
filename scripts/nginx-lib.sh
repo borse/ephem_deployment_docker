@@ -902,6 +902,64 @@ $(_render_dbmgr_block)
 NGINXEOF
 }
 
+# ── Key exchange: the post-quantum group ──────
+# X25519MLKEM768 is the post-quantum hybrid key exchange of TLS 1.3 (ML-KEM
+# with X25519). With it, traffic somebody records today stays closed to them
+# when they have a quantum computer later. Current browsers offer it; a
+# client that does not know it takes X25519 as before, so nobody is locked
+# out.
+#
+# nginx knows the name only when its OpenSSL is 3.5 or later, and an nginx
+# that does not know it refuses the whole config. So the nginx that will
+# load the config is asked first, with a config of one server that names the
+# group and nothing else (ssl_reject_handshake: no certificate needed).
+# A running nginx is asked in its own container, a stopped one through its
+# image. No answer counts as no. /tmp is the container's own scratch space.
+#
+# EPHEM_NGINX_PQ=yes or no skips the question: for the test suite.
+TLS_GROUP_PQ="X25519MLKEM768"
+TLS_GROUPS_CLASSIC="X25519:prime256v1:secp384r1"
+
+nginx_knows_pq() {
+    case "${EPHEM_NGINX_PQ:-}" in yes) return 0 ;; no) return 1 ;; esac
+    local conf run
+    conf="pid /tmp/ephem-pq.pid; error_log stderr; events {} http { server { listen 127.0.0.1:65443 ssl; ssl_reject_handshake on; ssl_ecdh_curve $TLS_GROUP_PQ; } }"
+    # shellcheck disable=SC2016  # $1 and $f are for the shell in the container
+    run='f=/tmp/ephem-pq.conf; printf "%s\n" "$1" > "$f" && nginx -t -q -c "$f"; rc=$?; rm -f "$f" /tmp/ephem-pq.pid; exit $rc'
+    if [ "$(nginx_state)" = running ]; then
+        dc exec -T nginx sh -c "$run" sh "$conf" </dev/null >/dev/null 2>&1
+    else
+        dc run --rm --no-deps -T --entrypoint sh nginx -c "$run" sh "$conf" </dev/null >/dev/null 2>&1
+    fi
+}
+
+tls_groups() {  # → the list for ssl_ecdh_curve, the post-quantum group first when nginx knows it
+    if nginx_knows_pq; then echo "$TLS_GROUP_PQ:$TLS_GROUPS_CLASSIC"; else echo "$TLS_GROUPS_CLASSIC"; fi
+}
+
+# Is the group in the config nginx serves from? (the file, no container asked)
+tls_pq_in_conf() {
+    grep -Eq "^[[:space:]]*ssl_ecdh_curve[[:space:]]+([^;]*:)?${TLS_GROUP_PQ}[:;]" "$NGINX_ACTIVE" 2>/dev/null
+}
+
+# After nginx itself changed (a new image): write the config again when its
+# key exchange line no longer matches what this nginx can do. Nothing is
+# touched on a server without HTTPS, or when the line is already right.
+tls_groups_catch_up() {
+    nginx_in_use >/dev/null 2>&1 || return 0
+    ssl_is_configured || return 0
+    local has=no can=no
+    tls_pq_in_conf && has=yes
+    nginx_knows_pq && can=yes
+    [ "$has" = "$can" ] && return 0
+    if [ "$can" = yes ]; then
+        echo -e "  ${CYAN}→${NC} This nginx knows the post-quantum key exchange ($TLS_GROUP_PQ): writing its config again"
+    else
+        echo -e "  ${CYAN}→${NC} This nginx does not know the key exchange group its config names ($TLS_GROUP_PQ): writing its config again"
+    fi
+    rerender_active_conf
+}
+
 # Write nginx/active.conf from scratch for exactly these domains.
 # Each domain is served by its own certificate when it has one; a domain
 # still riding a shared certificate keeps using it. A domain with no
@@ -910,6 +968,7 @@ render_active_conf() {  # render_active_conf DOMAIN...
     local domains=("$@") max d lin rendered=0
     [ ${#domains[@]} -eq 0 ] && { echo -e "${RED}✗${NC} render_active_conf: no domains"; return 1; }
     max="$(max_upload)"
+    local groups; groups="$(tls_groups)"
 
     local tmp; tmp="$(mktemp)"
     cat > "$tmp" <<NGINXEOF
@@ -979,7 +1038,12 @@ map \$upstream_http_content_security_policy \$ephem_csp {
 ssl_protocols TLSv1.2 TLSv1.3;
 ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
 ssl_prefer_server_ciphers off;
-ssl_ecdh_curve X25519:prime256v1:secp384r1;
+# Key exchange. X25519MLKEM768, when it stands first, is the post-quantum
+# hybrid: what is recorded today stays closed to a quantum computer later.
+# A browser that offers it gets it, any other takes X25519 as before. It is
+# written only when this server's nginx knows the name (OpenSSL 3.5 or
+# later); bash setup.sh writes this file again after nginx was updated.
+ssl_ecdh_curve ${groups};
 ssl_session_cache shared:SSL:10m;
 ssl_session_timeout 1d;
 ssl_session_tickets off;
@@ -1340,6 +1404,11 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
     ssl_prefer_server_ciphers off;
+    # Key exchange: left to this machine's OpenSSL (no ssl_ecdh_curve line).
+    # With OpenSSL 3.5 or later nginx then offers the post-quantum hybrid
+    # X25519MLKEM768 by itself, and X25519 to a client that does not know it.
+    # An older OpenSSL offers X25519 only, and would refuse a config that
+    # names the new group. Which one this machine has: openssl version
     # A resumed TLS session skips most of the handshake: one round trip less
     # per reconnect, which counts on slow links.
     ssl_session_cache shared:@P@_ssl:10m;
@@ -1656,6 +1725,10 @@ LogFormat "%a %t \"%r\" %>s %B us=%D \"%{Referer}i\" \"%{User-Agent}i\"" @P@_tim
     SSLCipherSuite ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
     SSLHonorCipherOrder off
     SSLSessionTickets off
+    # Key exchange: left to this machine's OpenSSL. With OpenSSL 3.5 or later
+    # Apache then offers the post-quantum hybrid X25519MLKEM768 by itself, and
+    # X25519 to a client that does not know it. Which one this machine has:
+    # openssl version
 
     # ── Security headers ──────────────────────
     # HSTS: browsers never try plain HTTP again for a year, so the session

@@ -1399,6 +1399,37 @@ age-keygen -o ephem-backup-key.txt        # keep this private key file in a vaul
 From then on each run produces a single encrypted `backups/TIMESTAMP.tar.age`
 instead of plain files, and any failed run cleans up after itself.
 
+**A post-quantum key.** age has two kinds of keys. The classic kind
+(`age1...`, one short line) works with the age Ubuntu installs. A backup
+encrypted to it is closed today, but somebody who kept a copy could open it
+once a quantum computer exists. The post-quantum kind (`age1pq1...`, one
+line of about 2000 characters) closes that too:
+
+```bash
+# On your ADMIN machine, with age 1.3 or later (check: age --version):
+age-keygen -pq -o ephem-backup-key.txt     # keep this private key file in a vault
+age-keygen -y ephem-backup-key.txt         # prints the public key again: one very long line
+```
+
+Put that line in `.env` as `BACKUP_AGE_RECIPIENT=`, whole and on one line.
+Before you do:
+
+- **The server needs age 1.3 or later**, and so does every machine a backup
+  is opened on. Ubuntu's own package is older (1.1 on 24.04, 1.2 on 26.04)
+  and refuses such a key. Install a current age from its authors (the
+  pre-built binaries, <https://github.com/FiloSottile/age#installation>) and
+  put `age` and `age-keygen` in `/usr/local/bin`. The scripts use the
+  newest age they find there or on the PATH, also when cron starts them.
+- **A key the server cannot use is found at once.** `scripts/backup.sh`
+  tries the key before it dumps anything, and stops with the reason when
+  the server's age refuses it. The Security check (`bash manage.sh`, `v`,
+  then `c`) says the same, before the night does.
+- **Keep the old private key.** Backups made before the change open only
+  with it. A backup cannot be encrypted to both kinds of key at once.
+- From its version 1.4 on, `age-keygen` makes the post-quantum kind without
+  being asked (its release notes say so). A key that starts with `age1pq1`
+  is one, whatever command made it.
+
 **Know when backups stop working.** Create a free check at
 [healthchecks.io](https://healthchecks.io) (or your own Uptime Kuma) and set
 `BACKUP_PING_URL=` in `.env`. The script pings it only after a fully
@@ -1833,6 +1864,15 @@ ephem-deploy/
 - A certificate of your own (where Let's Encrypt cannot be used) is checked
   before it is put in, its key is kept readable by root only, and ePHEM
   warns from 30 days before it ends: renewing it is yours
+- Post-quantum key exchange for HTTPS (`X25519MLKEM768`): traffic somebody
+  records today stays closed to them when they have a quantum computer
+  later. Current browsers use it, older ones connect as before. It is on
+  when the server's nginx knows it (OpenSSL 3.5 or later; the Security
+  check says which this server is). With a proxy on another machine, that
+  machine's OpenSSL decides. Not post-quantum: the certificates themselves
+  (no public authority issues such ones yet), the connection to a database
+  on another server, and backups unless their key is of that kind
+  ([Backups](#backups)). The whole picture: HARDENING.md, section 5f
 - Containers run with dropped capabilities and `no-new-privileges`; the
   office converter and its gate also have a read only filesystem
 - `bash manage.sh`, `v`, then `c` (Security check) shows every item above as it stands on

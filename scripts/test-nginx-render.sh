@@ -30,6 +30,23 @@ source "$REPO/scripts/nginx-lib.sh"
 # No certbot container here: pretend both domains have their own certificate.
 certs_refresh() { EPHEM_CERTS_TABLE=$'a.example.org\ta.example.org\tx\nb.example.org\tb.example.org\tx'; }
 
+# The key exchange line of every render below follows what this machine's
+# nginx:alpine can do, as it does on a server. There is no compose project
+# here: the library's own question, with docker run standing in for docker
+# compose.
+pq_ask() (  # pq_ask IMAGE → 0 when that nginx knows the post-quantum group
+    img="$1"
+    dc() {
+        case "$*" in
+            "ps -aq nginx") ;;
+            "run --rm --no-deps -T --entrypoint sh nginx "*) shift 7; docker run --rm --network none --entrypoint sh "$img" "$@" ;;
+            *) echo "unexpected: dc $*" >&2; return 1 ;;
+        esac
+    }
+    EPHEM_NGINX_PQ="" nginx_knows_pq
+)
+if pq_ask nginx:alpine; then export EPHEM_NGINX_PQ=yes; else export EPHEM_NGINX_PQ=no; fi
+
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS + 1)); printf '  \033[0;32m✓\033[0m %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf '  \033[0;31m✗\033[0m %s\n' "$1"; }
@@ -112,6 +129,49 @@ for state in "True:0" ":0" "False:1"; do
     out="$(nginx_t "$f")" && ok "ODOO_LIST_DB='$v' / https: nginx -t" || { bad "ODOO_LIST_DB='$v' / https: nginx -t"; printf '%s\n' "$out" | sed 's/^/      /'; }
 done
 
+echo; echo "Key exchange: the post-quantum group, only for an nginx that knows it"
+nginx_t_img() {  # nginx_t_img IMAGE FILE
+    docker run --rm --add-host odoo:127.0.0.1 \
+        -v "$2:/etc/nginx/conf.d/default.conf:ro" -v "$T/le:/etc/letsencrypt:ro" "$1" nginx -t 2>&1
+}
+docker image inspect nginx:1.26-alpine >/dev/null 2>&1 || docker pull -q nginx:1.26-alpine >/dev/null 2>&1
+docker image inspect nginx:1.18-alpine >/dev/null 2>&1 || docker pull -q nginx:1.18-alpine >/dev/null 2>&1
+pq_ask nginx:1.26-alpine && bad "nginx 1.26 (OpenSSL 3.3) is taken to know X25519MLKEM768" || ok "nginx 1.26 (OpenSSL 3.3) is asked: it does not know the group"
+pq_ask nginx:1.18-alpine && bad "nginx 1.18 (OpenSSL 1.1.1) is taken to know X25519MLKEM768" || ok "nginx 1.18 (OpenSSL 1.1.1) is asked: it does not know the group"
+[ "$EPHEM_NGINX_PQ" = yes ] && ok "this machine's nginx:alpine is asked: it knows the group" \
+    || echo "  (this machine's nginx:alpine does not know the group: docker pull nginx:alpine, then the checks with a current nginx run too)"
+printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\n' > "$T/.env"
+EPHEM_NGINX_PQ=no render_active_conf a.example.org b.example.org >/dev/null; f="$T/out/groups_classic.conf"; cp "$NGINX_ACTIVE" "$f"
+[ "$(grep -c '^ssl_ecdh_curve ' "$f")" -eq 1 ] && grep -qx 'ssl_ecdh_curve X25519:prime256v1:secp384r1;' "$f" \
+    && ok "for an nginx that does not know it: the line as it was" || bad "for an nginx that does not know it: $(grep '^ssl_ecdh_curve' "$f")"
+tls_pq_in_conf && bad "tls_pq_in_conf sees the group in a config without it" || ok "and the config is read as without the group"
+out="$(nginx_t_img nginx:1.26-alpine "$f")" && ok "nginx 1.26 loads that config" || { bad "nginx 1.26 refuses the config without the group"; printf '%s\n' "$out" | sed 's/^/      /'; }
+EPHEM_NGINX_PQ=yes render_active_conf a.example.org b.example.org >/dev/null; f="$T/out/groups_pq.conf"; cp "$NGINX_ACTIVE" "$f"
+[ "$(grep -c '^ssl_ecdh_curve ' "$f")" -eq 1 ] && grep -qx 'ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;' "$f" \
+    && ok "for an nginx that knows it: the group stands first, the others stay" || bad "for an nginx that knows it: $(grep '^ssl_ecdh_curve' "$f")"
+tls_pq_in_conf && ok "and the config is read as with the group" || bad "tls_pq_in_conf misses the group"
+out="$(nginx_t_img nginx:1.26-alpine "$f")" && bad "nginx 1.26 loads a config that names the group" \
+    || { printf '%s\n' "$out" | grep -q 'SSL_CTX_set1_curves_list' && ok "nginx 1.26 refuses a config that names the group: why nginx is asked first" || { bad "nginx 1.26 refused it for another reason"; printf '%s\n' "$out" | sed 's/^/      /'; }; }
+if [ "$EPHEM_NGINX_PQ" = yes ]; then
+    out="$(nginx_t "$f")" && ok "the current nginx loads it" || { bad "the current nginx refuses the config with the group"; printf '%s\n' "$out" | sed 's/^/      /'; }
+fi
+# After nginx was updated: written again only when the line no longer fits.
+catch_up() (  # catch_up KNOWS → "again" when the config would be written again, else "kept"
+    rerender_active_conf() { echo again; }
+    EPHEM_NGINX_PQ="$1" tls_groups_catch_up 2>/dev/null | grep -qx again && echo again || echo kept
+)
+cp "$T/out/groups_classic.conf" "$NGINX_ACTIVE"
+[ "$(catch_up yes)" = again ] && ok "after an update: the old line and an nginx that knows the group, written again" || bad "old line, nginx knows the group: not written again"
+[ "$(catch_up no)" = kept ]   && ok "after an update: the old line and an nginx that does not, left alone" || bad "old line, nginx does not know the group: written again"
+cp "$T/out/groups_pq.conf" "$NGINX_ACTIVE"
+[ "$(catch_up yes)" = kept ]  && ok "after an update: the group there and an nginx that knows it, left alone" || bad "the group there, nginx knows it: written again"
+[ "$(catch_up no)" = again ]  && ok "the group there and an nginx that does not know it: written again without it" || bad "the group there, nginx does not know it: left alone"
+printf 'SERVER_ACCESS=proxy\nPROXY_DOMAIN=a.example.org\nNGINX_MAX_UPLOAD=250M\n' > "$T/.env"
+[ "$(catch_up no)" = kept ]   && ok "behind a proxy on another machine: nothing is written here" || bad "proxy mode: a config was written"
+printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\n' > "$T/.env"
+render_http_only_conf >/dev/null
+[ "$(catch_up yes)" = kept ]  && ok "a server without HTTPS: nothing to write" || bad "HTTP-only: a config was written"
+
 echo; echo "A config from before the language prefix fix is told apart"
 printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\n' > "$T/.env"
 render_active_conf a.example.org b.example.org >/dev/null
@@ -167,6 +227,12 @@ inside_has() { docker exec -i "$CT" grep -c "$1" /etc/nginx/conf.d/default.conf 
 printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=all\n' > "$T/.env"; render_http_only_conf >/dev/null
 out=$(nginx_apply); printf '%s\n' "$out" | grep -q 'reloaded' && in_sync && [ "$(inside_has 'deny all')" = 0 ] \
     && ok "in-place write: reloaded, container serves the new config" || { bad "in-place write"; printf '%s\n' "$out"; }
+# The key exchange question in the running container: the answer the image
+# gave, nothing left in /tmp, nginx untouched.
+EPHEM_NGINX_PQ="" nginx_knows_pq && got=yes || got=no
+[ "$got" = "$EPHEM_NGINX_PQ" ] && ok "key exchange group, asked in the running container: $got, as through the image" || bad "running container says $got, the image $EPHEM_NGINX_PQ"
+[ -z "$(docker exec -i "$CT" sh -c 'ls /tmp/ephem-pq* 2>/dev/null')" ] && [ "$(docker inspect -f '{{.State.Status}}' "$CT")" = running ] && in_sync \
+    && ok "the question leaves no file behind, and nginx as it was" || bad "the question left something behind in the container"
 # b) replaced file (mv): the container is stale, nginx_apply must restart
 printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\n' > "$T/.env"
 NGINX_ACTIVE="$T/out/staged.conf" render_http_only_conf >/dev/null; mv "$T/out/staged.conf" "$NGINX_ACTIVE"
@@ -308,6 +374,20 @@ if docker run -d --name "$TC" --add-host odoo:127.0.0.1 -p 127.0.0.1::443 -p 127
     printf '%s\n' "$out" | grep -q 'TLSv1.3' && ok "TLS 1.3: accepted" || bad "TLS 1.3 was refused"
     out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -tls1_2 -cipher 'AES256-SHA:AES256-GCM-SHA384@SECLEVEL=0' </dev/null 2>&1)"
     printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && bad "a CBC / non forward-secret suite was accepted" || ok "CBC and non forward-secret suites: refused"
+    # Key exchange. A current client is the curl of the nginx image itself
+    # (OpenSSL 3.5 or later there, when nginx knows the group). An older
+    # browser is a client that offers one classic group and nothing else.
+    if [ "$EPHEM_NGINX_PQ" = yes ]; then
+        got="$(docker exec -i "$TC" curl -skv -o /dev/null --resolve a.example.org:443:127.0.0.1 https://a.example.org/web/login 2>&1 | grep -i 'SSL connection using' | tr -d '\r')"
+        printf '%s' "$got" | grep -q 'TLSv1.3.*X25519MLKEM768' && ok "a current client: the post-quantum key exchange (X25519MLKEM768)" || bad "a current client was given: $got"
+        c="$(docker exec -i "$TC" curl -sk -o /dev/null -w '%{http_code}' --resolve a.example.org:443:127.0.0.1 https://a.example.org/web/login 2>/dev/null)"
+        [ "$c" = 200 ] && ok "and the page comes through it (200)" || bad "over the post-quantum key exchange /web/login answered $c"
+    fi
+    out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -groups X25519 </dev/null 2>&1)"
+    printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && printf '%s\n' "$out" | grep -Eq '(Server|Peer) Temp Key: X25519,' \
+        && ok "a client that offers X25519 only (an older browser): connects as before" || bad "a client that offers X25519 only was refused"
+    out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -groups prime256v1 </dev/null 2>&1)"
+    printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && ok "a client that offers P-256 only: connects as before" || bad "a client that offers P-256 only was refused"
     # Database manager closed (ODOO_LIST_DB=False): refused by nginx itself.
     printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\nODOO_LIST_DB=False\n' > "$T/.env"
     render_active_conf a.example.org b.example.org >/dev/null

@@ -322,7 +322,34 @@ instead of a Let's Encrypt one:
   remark: browsers warn about it on every computer that was not told to
   trust it.
 - **Protocols and ciphers** are the same as with Let's Encrypt (TLS 1.2 and
-  1.3, set once for every domain); the certificate does not change them.
+  1.3, set once for every domain); the certificate does not change them,
+  nor the key exchange (section 5f).
+
+## 5f. Post-quantum encryption: what is covered
+
+The risk that counts today is "record now, decrypt later": somebody keeps a
+copy of encrypted traffic, or of an encrypted file, and opens it once a
+quantum computer exists. So what has to be closed first is the key exchange
+of connections that cross the internet, and files that are kept for years.
+A certificate is another matter: its signature cannot be broken after the
+fact, only while it is in use.
+
+| Part | Where it stands |
+|---|---|
+| Browser to the nginx on the server | Post-quantum key exchange (`X25519MLKEM768`) when the server's nginx knows it, which takes OpenSSL 3.5 or later. A browser that does not offer it uses X25519 as before |
+| Browser to a proxy on another machine | That machine's OpenSSL decides. From 3.5 on (Ubuntu 26.04) nginx and Apache offer it by themselves with the config ePHEM writes; an older one (Ubuntu 24.04) does not |
+| Backups (`BACKUP_AGE_RECIPIENT`) | Post-quantum with a key of that kind, which needs age 1.3 or later on the server: README → Backups, "A post-quantum key". A classic key is not |
+| ePHEM to a database on another server | Classic: the app image carries OpenSSL 3.0, which has no post-quantum key exchange. Keep that connection on a private network (section 5d) |
+| Certificates, Let's Encrypt or your own | Classic everywhere: no public authority issues post-quantum certificates yet |
+| SSH to the server | Ubuntu 24.04 and 26.04 prefer a post-quantum key exchange by default (OpenSSH 9.0 and later) |
+
+Nothing to switch on for the first row: `bash setup.sh` writes the nginx
+config with it, and the Security check (`bash manage.sh`, `v`, then `c`)
+has a line "HTTPS key exchange" that says whether it is on. When that line
+says the server's nginx is too old, it names the two commands that update
+it. An nginx that does not know the group would refuse a config that names
+it, which is why ePHEM asks the nginx first and never writes the name for
+one that does not.
 
 ## 6. Backups that survive the server
 
@@ -366,6 +393,12 @@ bash scripts/external-db.sh check
 # which domains use it; then what nginx really answers with (the dates)
 bash scripts/own-cert.sh list
 echo | openssl s_client -connect 127.0.0.1:443 -servername YOUR.DOMAIN 2>/dev/null | openssl x509 -noout -issuer -dates
+
+# Post-quantum key exchange (section 5f), asked from a machine whose OpenSSL
+# is 3.5 or later (openssl version). Expect a line
+# "Negotiated TLS1.3 group: X25519MLKEM768". An older OpenSSL cannot ask for
+# it and shows "Server Temp Key: X25519" whatever the server offers.
+echo | openssl s_client -connect YOUR.DOMAIN:443 -servername YOUR.DOMAIN 2>/dev/null | grep -i 'negotiated\|temp key'
 
 # Nobody gets a certificate for a name that is not yours (expect a failed
 # handshake, no certificate printed), nor by IP address

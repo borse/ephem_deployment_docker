@@ -1327,6 +1327,69 @@ fs_svc_for() {  # fs_svc_for DBNAME → service
 # The instance name behind a service ("odoo_2" → "2"), "" for the single odoo.
 svc_instance() { case "$1" in odoo_*) echo "${1#odoo_}" ;; *) echo "" ;; esac; }
 
+# ── age, and the key backups are encrypted to ──
+# BACKUP_AGE_RECIPIENT in .env holds a public key of age. There are two
+# kinds: the classic one (age1..., 62 characters) and the post-quantum one
+# (age1pq1..., about 2000 characters). A backup encrypted to a classic key
+# can be opened one day by whoever kept a copy and has a quantum computer by
+# then; one encrypted to a post-quantum key cannot.
+#
+# The post-quantum kind needs age 1.3 or later, on this server and wherever
+# a backup is opened again. The age Ubuntu packages is older (1.1 on 24.04,
+# 1.2 on 26.04) and refuses such a key. A newer age put in /usr/local/bin by
+# hand is found here from cron too, whose PATH leaves that folder out.
+
+# age_bin → the newest age on this server (every one on PATH, and
+# /usr/local/bin), or nothing. Of two with the same version, the first.
+# Always 0: a script under set -e reads the answer, not the code.
+age_bin() {
+    local c v best="" bv=""
+    while IFS= read -r c; do
+        { [ -n "$c" ] && [ -x "$c" ]; } || continue
+        v="$("$c" --version 2>/dev/null | head -n1 | sed 's/^v//' || true)"
+        printf '%s' "$v" | grep -Eq '^[0-9]+(\.[0-9]+)*$' || v=0
+        if [ -z "$best" ] || { [ "$v" != "$bv" ] && [ "$(printf '%s\n%s\n' "$bv" "$v" | sort -V | tail -n1)" = "$v" ]; }; then
+            best="$c"; bv="$v"
+        fi
+    done < <(type -aP age 2>/dev/null || true; echo /usr/local/bin/age)
+    [ -z "$best" ] || printf '%s\n' "$best"
+}
+age_version() {  # age_version [BINARY] → 1.1.1, or nothing
+    local b="${1:-$(age_bin)}"
+    [ -n "$b" ] || return 0
+    "$b" --version 2>/dev/null | head -n1 | sed 's/^v//' || true
+}
+age_key_is_pq() { case "$1" in age1pq1*) return 0 ;; *) return 1 ;; esac; }
+# Does this age open what a post-quantum key encrypted? (1.3 or later)
+age_opens_pq() {  # age_opens_pq [BINARY]
+    local v; v="$(age_version "${1:-}")"
+    printf '%s' "$v" | grep -Eq '^[0-9]+(\.[0-9]+)*$' || return 1
+    [ "$(printf '1.3\n%s\n' "$v" | sort -V | head -n1)" = 1.3 ]
+}
+
+# backup_key_problem KEY → nothing and 0 when this server's age encrypts to
+# that key; else the reason in lines for a person, and 1. The key is tried
+# on one byte, so age itself decides, whatever its version.
+backup_key_problem() {
+    local key="$1" bin err
+    bin="$(age_bin)"
+    if [ -z "$bin" ]; then
+        echo "BACKUP_AGE_RECIPIENT is set but 'age' is not installed."
+        echo "Install it with: sudo apt install -y age"
+        return 1
+    fi
+    err="$(printf 'x' | "$bin" -r "$key" 2>&1 >/dev/null)" && return 0
+    if age_key_is_pq "$key"; then
+        echo "BACKUP_AGE_RECIPIENT holds a post-quantum key (age1pq1...), and the age on this"
+        echo "server ($(age_version "$bin"), $bin) is too old for it: such a key needs age 1.3 or later."
+        echo "Ubuntu's own package is older. README, Backups, \"A post-quantum key\" says what to do."
+    else
+        echo "age does not take the key in BACKUP_AGE_RECIPIENT: $(printf '%s\n' "$err" | head -n1 | sed 's/^age: error: //' | tr -cd '[:print:]' | cut -c1-160)"
+        echo "It is the one line starting with age1 that age-keygen printed: whole, with nothing around it."
+    fi
+    return 1
+}
+
 # One tar.gz of every filestore this checkout owns, to stdout: one directory
 # per database at the top level, the layout scripts/backup.sh has always
 # written and the restore menu reads. Mounts the data volumes directly, so it
