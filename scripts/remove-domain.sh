@@ -91,16 +91,29 @@ done
 certs_refresh
 
 # ── Step 2: show the damage, then confirm ────
+# A certificate of your own (scripts/own-cert.sh) is never deleted here: it
+# is yours, and one with a star may be wanted for the next domain.
+OWN_SEEN=()
 echo -e "${BOLD}Will stop serving:${NC}"
 for d in "${REMOVE[@]}"; do
     LIN="$(lineage_for_domain "$d")" || LIN=""
+    OWN="$(own_cert_serving "$d")" || OWN=""
     if [ -z "$LIN" ]; then
-        echo "  • $d   (no certificate found — nginx block only)"
+        NOTE="no certificate found — nginx block only"
     elif [ "$(cert_domains_of "$LIN")" = "$d" ]; then
-        echo "  • $d   (certificate '$LIN' deleted)"
+        NOTE="certificate '$LIN' deleted"
     else
-        echo "  • $d   (taken off shared certificate '$LIN')"
+        NOTE="taken off shared certificate '$LIN'"
     fi
+    if [ -n "$OWN" ]; then
+        in_list "$OWN" "${OWN_SEEN[@]:-}" || OWN_SEEN+=("$OWN")
+        if [ -z "$LIN" ]; then
+            NOTE="your own certificate '$OWN' stays on this server"
+        else
+            NOTE="your own certificate '$OWN' stays on this server; Let's Encrypt $NOTE"
+        fi
+    fi
+    echo "  • $d   ($NOTE)"
 done
 echo ""
 if [ ${#KEEP[@]} -eq 0 ]; then
@@ -171,6 +184,16 @@ for d in "${REMOVE[@]}"; do
         fi
     fi
     certs_refresh
+done
+
+# Your own certificates that served a removed domain: said when no domain
+# is left that uses one.
+for OWN in "${OWN_SEEN[@]:-}"; do
+    [ -n "$OWN" ] || continue
+    if [ -z "$(own_cert_users "$OWN")" ]; then
+        echo -e "  ${YELLOW}!${NC} your own certificate '$OWN' is not used by any domain now. It stays on"
+        echo "     this server; to delete it:  bash scripts/own-cert.sh remove $OWN"
+    fi
 done
 
 # ── Step 4b: per-domain RPC entries ──────────

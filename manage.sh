@@ -1809,6 +1809,21 @@ v2_dbcert_notice() {
     done <<< "$text"
 }
 
+# An HTTPS certificate the organisation brought itself (scripts/own-cert.sh):
+# nobody renews it but its owner, so the first screen says when its end is
+# near. Read from a small file (scripts/nginx-lib.sh), no container is asked.
+v2_owncert_notice() {
+    local text mark="${YELLOW}!${NC}" first=1 line least
+    [ -s "$OWN_CERT_STAMP" ] || return 0
+    text=$(own_cert_warning); [ -n "$text" ] || return 0
+    least=$(own_cert_least_days)
+    if [ "${least:-0}" -lt 0 ]; then mark="${RED}✗${NC}"; fi
+    echo ""
+    while IFS= read -r line; do
+        if [ "$first" = 1 ]; then echo -e "  $mark $line"; first=0; else echo "     $line"; fi
+    done <<< "$text"
+}
+
 v2_scripts_notice() {
     local behind theirs mine
     [ -d "$V2_ROOT/.git" ] || return 0
@@ -1969,7 +1984,7 @@ v2_maintenance() { if local_mode; then v2_maintenance_local; else v2_maintenance
 
 # ── Web access (server) ───────────────────────
 v2_web_certs() {
-    local d lin doms hit shared
+    local d lin doms hit shared own end
     if ! ssl_is_configured; then
         echo -e "  ${YELLOW}!${NC} HTTP only: this server answers on any hostname."
         return 0
@@ -1978,6 +1993,19 @@ v2_web_certs() {
     v2_t_begin "Domain" "Expires" "Note"
     while IFS= read -r d; do
         [ -n "$d" ] || continue
+        # Served with a certificate of your own (scripts/own-cert.sh).
+        own="$(own_cert_serving "$d" || true)"
+        if [ -n "$own" ] && own_cert_exists "$own"; then
+            end="$(own_cert_end_of "$own")"
+            if [ "$(own_cert_days "$end")" -lt 0 ]; then
+                v2_t_add "$d" "$(own_cert_state_text "$end")" "$RED${V2_CS}your own: o puts the next one in"
+            elif [ "$(own_cert_days "$end")" -lt "$OWN_CERT_WARN_DAYS" ]; then
+                v2_t_add "$d" "$(own_cert_state_text "$end")" "$YELLOW${V2_CS}your own: o puts the next one in"
+            else
+                v2_t_add "$d" "$(own_cert_state_text "$end")" "your own, issued by $(own_cert_issuer_of "$own")"
+            fi
+            continue
+        fi
         hit=""; shared=""
         for lin in $(cert_lineages); do
             doms="$(cert_domains_of "$lin")"
@@ -2004,6 +2032,47 @@ v2_web_certs() {
     fi
 }
 
+# A certificate of your own (scripts/own-cert.sh): what is there, then put
+# one in, look at files without changing anything, or take one out.
+v2_own_cert() {
+    local C domain name
+    local -a files=()
+    echo -e "${CYAN}${BOLD}A certificate of your own${NC}"
+    echo ""
+    echo "  For a server that cannot use Let's Encrypt: the internet does not reach it,"
+    echo "  or your organisation issues its own certificates. You give the files; ePHEM"
+    echo "  checks them, keeps its own copy and warns 30 days before the end."
+    bash scripts/own-cert.sh list | sed 's/^/  /'
+    echo "  i) Put one in: the first one for a domain, or the next one (renewal)"
+    echo "  c) Check files only: says what it finds, changes nothing"
+    echo "  r) Remove one"
+    echo ""
+    read -r -p "  Choice, empty to go back: " C || { CHOICE=b; return 0; }
+    case "$C" in
+        i|I|c|C)
+            echo ""
+            echo "  The files, as your authority gave them: the certificate, its key (without a"
+            echo "  passphrase) and the authority's chain file when there is one. Any order;"
+            echo "  one file that holds them all works too."
+            read -r -a files -p "  Paths of the files, separated by spaces (empty to cancel): " || return 0
+            [ "${#files[@]}" -gt 0 ] || { echo "  Cancelled."; return 0; }
+            echo ""
+            echo "  The domain it is for on this server. Leave it empty for the next"
+            echo "  certificate of a domain this server serves already."
+            read -r -p "  Domain (empty = the domains it serves already): " domain || return 0
+            # shellcheck disable=SC2086  # no domain, one, or several: separate words
+            case "$C" in
+                i|I) bash scripts/own-cert.sh install $domain "${files[@]}" ;;
+                *)   bash scripts/own-cert.sh check $domain "${files[@]}" ;;
+            esac ;;
+        r|R)
+            read -r -p "  Name of the certificate to remove, as listed above (empty to cancel): " name || return 0
+            [ -n "$name" ] || { echo "  Cancelled."; return 0; }
+            bash scripts/own-cert.sh remove "$name" ;;
+        *)  CHOICE=b ;;
+    esac
+}
+
 v2_web() {
     local access ssl
     while true; do
@@ -2023,8 +2092,10 @@ v2_web() {
                         v2_opt r "Remove domain(s): drops nginx block and certificate, keeps the data"
                         v2_opt c "Split a shared certificate into one per domain"
                         v2_opt s "HTTPS details: certificates, renewal, how to redo it"
+                        v2_opt o "Your own certificate, where Let's Encrypt cannot be used: put in, renew, remove"
                     else
                         v2_opt s "Set up HTTPS (Let's Encrypt)"
+                        v2_opt o "Set up HTTPS with your own certificate, where Let's Encrypt cannot be used"
                     fi ;;
         esac
         v2_head "Settings"
@@ -2043,6 +2114,7 @@ v2_web() {
             r:nginx|R:nginx)     if [ "$ssl" = 1 ]; then v2_do menu_domain_remove; else v2_bad; fi ;;
             c:nginx|C:nginx)     if [ "$ssl" = 1 ]; then v2_do bash scripts/split-certs.sh; else v2_bad; fi ;;
             s:nginx|S:nginx)     v2_do menu_ssl ;;
+            o:nginx|O:nginx)     v2_do v2_own_cert ;;
             u:nginx|U:nginx|u:proxy|U:proxy) v2_do menu_upload_limit ;;
             p:nginx|P:nginx|p:proxy|P:proxy) v2_do menu_rpc ;;
             f:*|F:*)             v2_do menu_dbfilter ;;
@@ -2358,6 +2430,7 @@ v2_home() {
         v2_autostart_notice
         v2_scripts_notice
         v2_dbcert_notice
+        v2_owncert_notice
         v2_home_options
         v2_prompt
         [ -n "$V2_ANS" ] || continue

@@ -26,6 +26,8 @@ odoo.conf
 # NGINX HTTP-only backup (created by ssl-setup.sh)
 nginx/active.conf
 nginx/active.conf.bak
+# a certificate of your own (scripts/own-cert.sh): when each one ends, for the warnings
+nginx/own-certs.tsv
 # proxy mode: the configs written for the proxy machine, nginx and Apache (addresses)
 nginx/proxy/
 # database on another server: its certificate authority file, put there by setup.sh

@@ -105,6 +105,10 @@ for d in "${DOMAIN_ARRAY[@]}"; do
             echo -e "  ${YELLOW}!${NC} $d keeps its existing certificate '$LIN'"
             echo "     (give it one of its own: bash manage.sh, Web access (w), then c)"
             OK_DOMAINS+=("$d")
+        elif OWN="$(own_cert_for "$d")"; then
+            # No Let's Encrypt certificate, but one the organisation brought.
+            echo -e "  ${YELLOW}!${NC} $d keeps your own certificate '$OWN'"
+            OK_DOMAINS+=("$d")
         else
             echo -e "  ${RED}✗${NC} $d — certificate request failed, leaving it out"
         fi
@@ -119,6 +123,10 @@ if [ ${#OK_DOMAINS[@]} -eq 0 ]; then
     echo "  - Your domain points to this server (run: dig +short ${DOMAIN_ARRAY[0]})"
     echo "  - Ports 80 and 443 are open (run: sudo ufw allow 80 && sudo ufw allow 443)"
     echo "  - NGINX is running (run: docker compose ps)"
+    echo ""
+    echo "Let's Encrypt has to reach this server from the internet. Where it cannot,"
+    echo "or where certificates come from your own authority, bring your own:"
+    echo "  bash scripts/own-cert.sh install ${DOMAIN_ARRAY[0]} FILE [FILE...]"
     echo ""
     exit 1
 fi
@@ -158,11 +166,22 @@ echo "========================================="
 echo -e "${GREEN}✓ SSL is active!${NC}"
 echo ""
 echo "Your site is now available at:"
+OWN_USED=""
 for d in "${OK_DOMAINS[@]}"; do
-    echo "  https://$d   (certificate: $d)"
+    if OWN="$(own_cert_serving "$d")"; then
+        echo "  https://$d   (your own certificate '$OWN')"
+        OWN_USED="$OWN"
+    else
+        echo "  https://$d   (certificate: $d)"
+    fi
 done
 echo ""
 echo "Certificates renew automatically, each on its own schedule."
+if [ -n "$OWN_USED" ]; then
+    echo "A certificate of your own is used before a Let's Encrypt one, and renewing"
+    echo "it is yours. To use Let's Encrypt for its domains instead:"
+    echo "  bash scripts/own-cert.sh remove $OWN_USED"
+fi
 echo "Add or remove domains later:  bash manage.sh, Web access (w), then a or r"
 echo "========================================="
 echo ""

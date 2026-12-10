@@ -783,7 +783,10 @@ menu_status() {
         for lin in $(cert_lineages); do
             printf '  %-34s expires %s\n' "$lin" "$(cert_expiry_of "$lin")"
         done
-        [ -z "$(cert_lineages)" ] && \
+        for lin in $(own_certs); do
+            printf '  %-34s your own, valid until %s\n' "$lin" "$(own_cert_state_text "$(own_cert_end_of "$lin")")"
+        done
+        [ -z "$(cert_lineages)$(own_certs)" ] && \
             echo -e "  ${YELLOW}!${NC} nginx serves HTTPS but no certificate could be read"
     else
         echo "  none (HTTP-only server)"
@@ -953,8 +956,18 @@ menu_ssl() {
                 printf "    %-34s expires %s\n" "$lin" "$(cert_expiry_of "$lin")"
             fi
         done
+        for lin in $(own_certs); do
+            printf "    %-34s your own, valid until %s\n" "$lin" "$(own_cert_state_text "$(own_cert_end_of "$lin")")"
+        done
         echo ""
-        echo "  Certificates renew automatically (certbot container, checked every 12h)."
+        if [ -z "$(own_certs)" ]; then
+            echo "  Certificates renew automatically (certbot container, checked every 12h)."
+        else
+            echo "  A certificate of your own is renewed by you: Web access (w), then o,"
+            echo "  or bash scripts/own-cert.sh install NEW-FILES."
+            [ -n "$(cert_lineages)" ] && \
+                echo "  The Let's Encrypt ones renew automatically (certbot container, checked every 12h)."
+        fi
         echo "  • Add or remove a domain:  menu item 2 (Manage domains)"
         echo "  • Re-run from scratch:     bash scripts/ssl-setup.sh DOMAIN EMAIL"
         echo ""
@@ -966,6 +979,8 @@ menu_ssl() {
     echo "  SSL is NOT set up yet (HTTP only)."
     echo "  Requirements: a DNS record pointing at this server, ports 80+443 open"
     echo "  at your cloud provider."
+    echo "  Where the internet cannot reach this server, or certificates come from your"
+    echo "  own authority: cancel here, then Web access (w), o (your own certificate)."
     echo ""
     read -r -p "  Domain(s), comma-separated (empty to cancel): " DOMAINS
     [ -z "${DOMAINS:-}" ] && { echo "  Cancelled."; return 0; }

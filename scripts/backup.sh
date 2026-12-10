@@ -195,6 +195,16 @@ db_cert_refresh
 while IFS= read -r line; do
     if [ -n "$line" ]; then echo "[$TIMESTAMP] WARNING: $line" >&2; fi
 done < <(db_cert_warning)
+# The same for an HTTPS certificate the organisation brought itself
+# (scripts/own-cert.sh): nobody renews that one but its owner. Read from a
+# small file next to the nginx config; no container is asked.
+if [ -s "$SCRIPT_DIR/nginx/own-certs.tsv" ]; then
+    # shellcheck source=nginx-lib.sh
+    source "$SCRIPT_DIR/scripts/nginx-lib.sh"
+    while IFS= read -r line; do
+        if [ -n "$line" ]; then echo "[$TIMESTAMP] WARNING: $line" >&2; fi
+    done < <(own_cert_warning)
+fi
 echo "[$TIMESTAMP] Backup complete."
 
 # Tell the monitor we succeeded (only reached if everything above passed)

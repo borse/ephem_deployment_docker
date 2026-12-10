@@ -296,6 +296,34 @@ answers). Day to day (the menus, the check, the nightly backup, module
 updates) that leaves no `FATAL` line there, so one from that address is
 worth a question.
 
+## 5e. An HTTPS certificate of your own
+
+Where the nginx on the server serves a certificate your organisation
+brought (`bash scripts/own-cert.sh`, README → A certificate of your own)
+instead of a Let's Encrypt one:
+
+- **The key.** ePHEM keeps its own copy in the certificate volume
+  (`certbot-etc`, under `own/`), readable by root only, next to the Let's
+  Encrypt keys and held the same way: nginx reads the volume read only, and
+  it is not part of the nightly backup. The key file you gave is not needed
+  on the server afterwards. Keep one copy where your organisation keeps its
+  keys (a rebuilt server needs the files again), and delete the one on the
+  server (`shred -u FILE`): a key lying in a home directory is what leaks.
+- **A new key at each renewal** is the better habit (a new request to the
+  authority), and costs nothing here: the script takes whatever key belongs
+  to the new certificate.
+- **The end of its validity** is yours to watch. ePHEM warns from 30 days
+  before, on the first screen of `bash manage.sh` and in the nightly backup
+  log (`backups/backup.log`), but only to somebody who looks at one of the
+  two. Put the date in the calendar of whoever asks the authority.
+- **What is refused**: a key under 2048 bits (RSA), a certificate signed
+  with SHA-1 or MD5, a certificate past its end or not valid yet, one that
+  does not name the domain. A self signed certificate is accepted, with a
+  remark: browsers warn about it on every computer that was not told to
+  trust it.
+- **Protocols and ciphers** are the same as with Let's Encrypt (TLS 1.2 and
+  1.3, set once for every domain); the certificate does not change them.
+
 ## 6. Backups that survive the server
 
 `scripts/backup.sh` runs nightly via cron (README → Backups). Three
@@ -333,6 +361,11 @@ docker compose exec db psql -U odoo -d postgres -c \
 # Database on another server instead (section 5d): the connection, the
 # certificate, the role and the chat path in one go (expect "fit for ePHEM")
 bash scripts/external-db.sh check
+
+# A certificate of your own (section 5e): what is kept, until when, and
+# which domains use it; then what nginx really answers with (the dates)
+bash scripts/own-cert.sh list
+echo | openssl s_client -connect 127.0.0.1:443 -servername YOUR.DOMAIN 2>/dev/null | openssl x509 -noout -issuer -dates
 
 # Nobody gets a certificate for a name that is not yours (expect a failed
 # handshake, no certificate printed), nor by IP address

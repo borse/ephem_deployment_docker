@@ -6,6 +6,10 @@
 # server block. Nothing shared is expanded, so a later removal is a clean
 # delete and one broken domain can never block another one's renewal.
 #
+# A domain that a certificate of your own covers (scripts/own-cert.sh, for
+# servers that cannot use Let's Encrypt) is added with that certificate:
+# Let's Encrypt is not asked, and its DNS record is not looked at.
+#
 # This adds routing only. It never creates a database: point the domain at a
 # database of the same first label (training.pheoc.com → 'training') that you
 # restore, duplicate or create from the Databases menu in manage.sh.
@@ -96,56 +100,78 @@ if [ ${#CANDIDATES[@]} -eq 0 ]; then
     exit 0
 fi
 
-# ── Step 3: DNS ──────────────────────────────
-echo ""
-echo "Checking DNS (each domain must point at this server: $(server_ip))..."
-TO_ADD=()
+# A domain that a certificate of your own covers needs nothing from Let's
+# Encrypt, and no DNS record the internet can see: it goes straight to nginx.
+OWN_ADD=()
+LE_CANDIDATES=()
 for d in "${CANDIDATES[@]}"; do
-    OTHER_IP="$(dns_check "$d")"; RC=$?
-    case $RC in
-        0)  echo -e "  ${GREEN}✓${NC} $d" ;;
-        1)  echo -e "  ${RED}✗${NC} $d does not resolve — ask IT for a DNS A record. Skipping."
-            continue ;;
-        2)  echo -e "  ${YELLOW}!${NC} $d resolves to $OTHER_IP, not $(server_ip)"
-            read -r -p "     Try it anyway? [y/N]: " REPLY
-            [[ "${REPLY:-N}" =~ ^[Yy]$ ]] || { echo "     Skipping $d"; continue; } ;;
-    esac
-    TO_ADD+=("$d")
-done
-
-if [ ${#TO_ADD[@]} -eq 0 ]; then
-    echo ""
-    echo -e "${RED}✗ No domain was ready to add.${NC}"
-    exit 1
-fi
-
-# ── Step 4: email for the certificates ───────
-EMAIL="$(ssl_email)"
-if [ -z "$EMAIL" ]; then
-    read -r -p "Email for certificate expiry notices: " EMAIL
-    [ -z "${EMAIL:-}" ] && { echo "Cancelled."; exit 1; }
-fi
-
-# ── Step 5: one certificate per domain ───────
-echo ""
-echo -e "${BOLD}Issuing one certificate per domain${NC} (Let's Encrypt, webroot)"
-ISSUED=()
-FAILED=()
-for d in "${TO_ADD[@]}"; do
-    echo ""
-    echo -e "  ${CYAN}→${NC} certbot certonly -d $d --cert-name $d"
-    if issue_cert "$d" "$EMAIL" 2>&1 | sed 's/^/     /'; then
-        ISSUED+=("$d")
+    if OWN_NAME="$(own_cert_live_for "$d")"; then
+        echo -e "${GREEN}✓${NC} $d: covered by your own certificate '$OWN_NAME' (valid until $(own_cert_date "$(own_cert_end_of "$OWN_NAME")")). Let's Encrypt is not asked."
+        OWN_ADD+=("$d")
     else
-        echo -e "  ${RED}✗${NC} Certificate for $d failed — skipping this domain."
-        FAILED+=("$d")
+        LE_CANDIDATES+=("$d")
     fi
 done
 
-if [ ${#ISSUED[@]} -eq 0 ]; then
+# ── Step 3: DNS ──────────────────────────────
+TO_ADD=()
+if [ ${#LE_CANDIDATES[@]} -gt 0 ]; then
+    echo ""
+    echo "Checking DNS (each domain must point at this server: $(server_ip))..."
+    for d in "${LE_CANDIDATES[@]}"; do
+        OTHER_IP="$(dns_check "$d")"; RC=$?
+        case $RC in
+            0)  echo -e "  ${GREEN}✓${NC} $d" ;;
+            1)  echo -e "  ${RED}✗${NC} $d does not resolve — ask IT for a DNS A record. Skipping."
+                continue ;;
+            2)  echo -e "  ${YELLOW}!${NC} $d resolves to $OTHER_IP, not $(server_ip)"
+                read -r -p "     Try it anyway? [y/N]: " REPLY
+                [[ "${REPLY:-N}" =~ ^[Yy]$ ]] || { echo "     Skipping $d"; continue; } ;;
+        esac
+        TO_ADD+=("$d")
+    done
+fi
+
+if [ ${#TO_ADD[@]} -eq 0 ] && [ ${#OWN_ADD[@]} -eq 0 ]; then
+    echo ""
+    echo -e "${RED}✗ No domain was ready to add.${NC}"
+    echo "  With a certificate of your own instead of Let's Encrypt (a server the"
+    echo "  internet does not reach, or your organisation's own authority):"
+    echo "    bash scripts/own-cert.sh install DOMAIN FILE [FILE...]"
+    exit 1
+fi
+
+ISSUED=()
+FAILED=()
+if [ ${#TO_ADD[@]} -gt 0 ]; then
+    # ── Step 4: email for the certificates ───────
+    EMAIL="$(ssl_email)"
+    if [ -z "$EMAIL" ]; then
+        read -r -p "Email for certificate expiry notices: " EMAIL
+        [ -z "${EMAIL:-}" ] && { echo "Cancelled."; exit 1; }
+    fi
+
+    # ── Step 5: one certificate per domain ───────
+    echo ""
+    echo -e "${BOLD}Issuing one certificate per domain${NC} (Let's Encrypt, webroot)"
+    for d in "${TO_ADD[@]}"; do
+        echo ""
+        echo -e "  ${CYAN}→${NC} certbot certonly -d $d --cert-name $d"
+        if issue_cert "$d" "$EMAIL" 2>&1 | sed 's/^/     /'; then
+            ISSUED+=("$d")
+        else
+            echo -e "  ${RED}✗${NC} Certificate for $d failed — skipping this domain."
+            FAILED+=("$d")
+        fi
+    done
+fi
+
+if [ ${#ISSUED[@]} -eq 0 ] && [ ${#OWN_ADD[@]} -eq 0 ]; then
     echo ""
     echo -e "${RED}✗ No certificate was issued — nothing changed.${NC}"
     echo "  Check that the domains point here and ports 80/443 are open."
+    echo "  With a certificate of your own instead of Let's Encrypt:"
+    echo "    bash scripts/own-cert.sh install DOMAIN FILE [FILE...]"
     exit 1
 fi
 
@@ -153,7 +179,7 @@ fi
 echo ""
 echo "Updating nginx..."
 certs_refresh
-ALL=("${CURRENT[@]:-}" "${ISSUED[@]}")
+ALL=("${CURRENT[@]:-}" "${ISSUED[@]:-}" "${OWN_ADD[@]:-}")
 CLEAN=()
 for d in "${ALL[@]}"; do [ -n "$d" ] && CLEAN+=("$d"); done
 
@@ -163,15 +189,24 @@ nginx_apply || exit 1
 # ── Summary ──────────────────────────────────
 echo ""
 echo "========================================="
-echo -e "${GREEN}✓ Added: ${ISSUED[*]}${NC}"
+ADDED=()
+for d in "${ISSUED[@]:-}" "${OWN_ADD[@]:-}"; do [ -n "$d" ] && ADDED+=("$d"); done
+echo -e "${GREEN}✓ Added: ${ADDED[*]}${NC}"
 [ ${#FAILED[@]} -gt 0 ] && echo -e "${RED}✗ Failed: ${FAILED[*]}${NC}"
 echo ""
-echo "Each one now has its own certificate, renewed on its own schedule."
+if [ ${#ISSUED[@]} -gt 0 ]; then
+    [ ${#OWN_ADD[@]} -gt 0 ] && echo "From Let's Encrypt: ${ISSUED[*]}"
+    echo "Each one now has its own certificate, renewed on its own schedule."
+fi
+if [ ${#OWN_ADD[@]} -gt 0 ]; then
+    echo "With your own certificate: ${OWN_ADD[*]}"
+    echo "Renewing that one is yours: bash scripts/own-cert.sh list says when it ends."
+fi
 echo ""
 echo -e "${BOLD}No database was created.${NC} With dbfilter on (subdomain = database"
 echo "name), each domain serves the database named after its first label:"
 echo ""
-for d in "${ISSUED[@]}"; do
+for d in "${ADDED[@]}"; do
     printf '  https://%-38s → database: %s\n' "$d" "${d%%.*}"
 done
 echo ""

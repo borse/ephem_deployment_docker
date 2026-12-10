@@ -33,6 +33,7 @@ The script asks what you're setting up and walks you through the rest. The rest 
   - [Where the database is](#where-the-database-is)
   - [Configure Your Settings](#configure-your-settings)
   - [Set Up SSL](#set-up-ssl)
+  - [A certificate of your own](#a-certificate-of-your-own)
   - [Open ePHEM](#open-ephem)
 - [Mode 2 — Demo / Evaluate](#mode-2--demo--evaluate)
 - [Mode 3 — Developer](#mode-3--developer)
@@ -200,7 +201,7 @@ After choosing **1**, setup asks how people will reach ePHEM:
 
 | Choice | Address | What runs |
 |---|---|---|
-| **1) Reverse proxy (nginx) on this server** | `https://your.domain` or `http://SERVER_IP` | Production. nginx in front of Odoo, on ports 80/443: domains, HTTPS, RPC blocking |
+| **1) Reverse proxy (nginx) on this server** | `https://your.domain` or `http://SERVER_IP` | Production. nginx in front of Odoo, on ports 80/443: domains, HTTPS (a Let's Encrypt certificate, or [your own](#a-certificate-of-your-own)), RPC blocking |
 | **2) Reverse proxy on another machine (nginx, Apache, etc.)** | `https://your.domain`, served by that machine | Production. Odoo only, with workers; the other machine's proxy holds the domain and HTTPS. Setup gives you a ready config file for nginx or Apache to copy to that machine; for another proxy, use it as an example |
 | **3) No reverse proxy, Odoo on a port** | `http://SERVER_IP:8069`, or the port you choose | Training or temporary. Odoo only: no nginx, no domain, no HTTPS. Not recommended for real production |
 
@@ -522,19 +523,112 @@ bash setup.sh
 
 ### Set Up SSL
 
-`bash setup.sh` asks for the domain name and the email, and gets the
-certificate at the end of the same run, so the site is on HTTPS before
-anyone opens it. Create the first database only then: on plain HTTP its
-passwords cross the network readable.
+`bash setup.sh` asks for the domain name, then which certificate:
 
-When that attempt could not work yet (the DNS record was not there), run
-setup again once it is, or do it by hand:
+1. **Let's Encrypt** (Enter): free, issued and renewed by itself. Setup asks
+   for an email and gets the certificate at the end of the same run.
+2. **Your organisation's own**: for a server Let's Encrypt cannot reach, or
+   where certificates come from your own authority. Setup asks for its
+   files: see [A certificate of your own](#a-certificate-of-your-own).
+
+Either way the site is on HTTPS before anyone opens it. Create the first
+database only then: on plain HTTP its passwords cross the network readable.
+
+When the Let's Encrypt attempt could not work yet (the DNS record was not
+there), run setup again once it is, or do it by hand:
 
 ```bash
 bash scripts/ssl-setup.sh ephem.health.gov.xx admin@health.gov.xx
 ```
 
-> **SSL prerequisite:** Port 80 and 443 must be open on your server firewall, and your domain DNS must already point to the server's IP. Let's Encrypt will fail if either is missing.
+> **Let's Encrypt prerequisite:** ports 80 and 443 must be reachable from the internet, and your domain's DNS must already point to the server's public address. Let's Encrypt fails if either is missing: it checks the domain by connecting to it from outside. A server on an internal network cannot use it; use a certificate of your own.
+
+### A certificate of your own
+
+For a server that cannot use Let's Encrypt: the internet does not reach it
+(an internal network, a VPN), or your organisation issues its certificates
+itself or buys them from an authority. You bring the files, the nginx on
+this server serves them, and Let's Encrypt is asked nothing.
+
+**What you need**, from your authority, as it gave them (text files such as
+`.pem`, `.crt`, `.cer`, `.key`, or their binary form):
+
+| File | What it is |
+|---|---|
+| The certificate | For the domain of this server (or `*.your.domain`). It must list the domain as a "subject alternative name" |
+| Its key | Made together with the request to the authority. **Without a passphrase**: nginx starts unattended and cannot ask for one |
+| The chain | The authority's own certificate(s), when it gave any (often called *chain*, *intermediate* or *ca-bundle*). Without it some browsers and phones refuse the site |
+
+The order does not matter, and one file that holds all of them works too.
+A `.pfx` or `.p12` file is turned into text first:
+`openssl pkcs12 -in FILE.pfx -out all.pem -noenc` (older openssl: `-nodes`).
+
+**On a new server**, copy the files to it, run `bash setup.sh`, give the
+domain, choose **2** and give the paths of the files. HTTPS is on at the end
+of the run.
+
+**On a server that already runs**, from the menu (`bash manage.sh`, `w`,
+then `o`), or:
+
+```bash
+# the first time for a domain: turns HTTPS on for it, or adds it to the ones served
+bash scripts/own-cert.sh install ephem.health.gov.xx /root/ephem.crt /root/ephem.key /root/chain.crt
+
+# only look: what the files hold, and whether they would be accepted. Changes nothing
+bash scripts/own-cert.sh check /root/ephem.crt /root/ephem.key /root/chain.crt
+
+# what is on this server, until when, and which domains use it
+bash scripts/own-cert.sh list
+```
+
+Before anything changes, the files are checked: the key belongs to the
+certificate and has no passphrase, the certificate is in date and is for
+the domain, the chain fits. Then nginx tests the result. A refusal says why
+in plain words and leaves the server exactly as it was. At the end the
+script asks nginx for the domain and compares the certificate it answers
+with.
+
+ePHEM keeps its own copy inside the same store as the Let's Encrypt
+certificates (a Docker volume only root reads), so the files you gave are
+not needed on the server afterwards. Keep them where your organisation
+keeps its keys, off this server: the backups do not hold them, and a
+rebuilt server needs them again. Then delete the key on the server.
+
+**Renewing is yours.** Nobody can renew such a certificate for you. From
+30 days before its end, the first screen of `bash manage.sh` shows a
+warning and the nightly backup writes one into its log; the Web access
+screen (`w`) shows the day and the days left for every domain. Put the next
+one in the same way, with no downtime:
+
+```bash
+bash scripts/own-cert.sh install /root/ephem-2028.crt /root/ephem.key /root/chain.crt
+```
+
+**An authority browsers do not know.** A certificate from your
+organisation's own authority is trusted only by computers that were told to
+trust that authority (your IT installs its root certificate on them, usually
+for every machine at once). On any other device the browser warns. The
+script says so when it sees such a certificate; it cannot change it.
+
+**Several domains.** A certificate with a star (`*.health.gov.xx`) covers
+every name one level under it, so `bash scripts/add-domain.sh
+training.health.gov.xx` then adds the domain with it, without Let's Encrypt
+and without looking at DNS. A domain with no certificate of yours still
+goes to Let's Encrypt: both kinds live side by side on one server. When
+more than one of your certificates covers a domain, one that names the
+domain itself goes before one with a star, and of two alike the one that
+ends later; one past its end is used only when there is nothing else.
+
+**Going back to Let's Encrypt**, or taking a certificate off the server:
+
+```bash
+bash scripts/own-cert.sh remove ephem.health.gov.xx     # the name shown by "list"
+```
+
+It says what each of its domains is served with afterwards. A domain that
+would be left with no certificate is offered a Let's Encrypt one first, and
+nothing is removed when that fails. Removing a domain
+(`bash scripts/remove-domain.sh`) never deletes a certificate of yours.
 
 ### Open ePHEM
 
@@ -1046,6 +1140,13 @@ certificate and its own nginx server block, so adding or removing one never
 touches the others — and a domain whose DNS record disappears cannot block
 everybody else's renewal.
 
+**With a certificate of your own** (a server Let's Encrypt cannot reach, or
+your organisation's own authority): a domain your certificate covers is
+added with it, and Let's Encrypt is not asked. For a domain it does not
+cover, put its certificate in with
+`bash scripts/own-cert.sh install NEW.DOMAIN FILES`, which adds the domain
+too. See [A certificate of your own](#a-certificate-of-your-own).
+
 **A domain is routing only.** Adding one creates no database: it points at a
 database named after its first label, which you restore, duplicate or create
 when you are ready.
@@ -1057,6 +1158,7 @@ bash manage.sh      # w (Web access), then
                     #   a   Add domain(s), space-separated for several
                     #   r   Remove domain(s), space-separated for several
                     #   c   Split a shared certificate into one per domain
+                    #   o   Your own certificate: put in, renew, remove
 ```
 
 **Manual steps** (what the menu runs for you):
@@ -1069,7 +1171,8 @@ bash scripts/add-domain.sh training.health.gov.xx simex.health.gov.xx
 ```
 
 **Remove domains** (one or many) — deletes the nginx block and the
-certificate, keeps the database and filestore:
+Let's Encrypt certificate, keeps the database and filestore (a certificate
+of your own stays on the server):
 
 ```bash
 bash scripts/remove-domain.sh training.health.gov.xx simex.health.gov.xx
@@ -1460,6 +1563,7 @@ recognised from its files, and the menu offers to record it.
 | Add domain(s) | `bash manage.sh`, `w`, then `a`, or `bash scripts/add-domain.sh new.domain.com other.domain.com` |
 | Remove domain(s) | `bash manage.sh`, `w`, then `r`, or `bash scripts/remove-domain.sh old.domain.com` |
 | One certificate per domain (migrate) | `bash manage.sh`, `w`, then `c`, or `bash scripts/split-certs.sh` |
+| HTTPS with your own certificate (no Let's Encrypt): put in, renew, remove | `bash manage.sh`, `w`, then `o`, or `bash scripts/own-cert.sh install DOMAIN FILES` |
 | Create an empty database | `bash manage.sh`, `d`, then `n` |
 | Duplicate a database | `bash manage.sh`, `d`, then `d`, or `bash scripts/duplicate-db.sh source target1 target2` |
 | Snapshot a tenant on a non-Docker VM | `bash scripts/vm-snapshot.sh` (on the VM) |
@@ -1522,6 +1626,25 @@ Then retry:
 ```bash
 bash scripts/ssl-setup.sh yourdomain.com your@email.com
 ```
+
+Let's Encrypt checks the domain by connecting to the server from the
+internet. A server on an internal network, or behind a firewall that will
+not be opened, can never pass that check: use
+[a certificate of your own](#a-certificate-of-your-own) there.
+
+### My own certificate is refused, or browsers warn
+
+`bash scripts/own-cert.sh check FILES` says what is wrong with the files,
+and changes nothing. The usual causes:
+
+| What it says | What to do |
+|---|---|
+| The key is locked with a passphrase | `openssl pkey -in locked.key -out key-open.pem`, then give `key-open.pem` |
+| The key does not belong to any certificate in these files | The key must be the one made with the request for *this* certificate. A renewal made with a new request has a new key |
+| The certificate is not for the domain | It lists other names. A star covers one level only: `*.health.gov.xx` covers `ephem.health.gov.xx`, not `health.gov.xx` and not `a.b.health.gov.xx` |
+| The certificate names no site | It has no "subject alternative name". Ask the authority for one that lists the domain |
+| Only the certificate itself was given (a remark, not a refusal) | Add the authority's chain file. Without it a desktop browser often still works while a phone does not |
+| It comes from an authority browsers do not know (a remark) | Your IT installs that authority's root certificate on the users' computers. Nothing on the server can replace that |
 
 ### New domain shows wrong database
 
@@ -1624,8 +1747,11 @@ ephem-deploy/
 ├── scripts/
 │   ├── macos/                      ← Native developer setup on macOS (install.sh, dev.sh): docs/macos-native-dev.md
 │   ├── ssl-setup.sh                ← Set up HTTPS with Let's Encrypt
+│   ├── own-cert.sh                 ← HTTPS with a certificate of your own, where Let's Encrypt cannot be used: install, renew, check, list, remove
+│   ├── own-cert-check.py           ← Reads and checks the files of such a certificate (run inside the certbot container by own-cert.sh)
+│   ├── test-own-cert.sh            ← Developer machine: tests of the above with a throwaway authority, a real nginx and a client that checks the chain
 │   ├── add-domain.sh               ← Add domains (one certificate each)
-│   ├── remove-domain.sh            ← Stop serving domains, delete their certificates
+│   ├── remove-domain.sh            ← Stop serving domains, delete their Let's Encrypt certificates
 │   ├── split-certs.sh              ← Split one shared certificate into one per domain
 │   ├── nginx-lib.sh                ← Shared nginx/certificate helpers used by the above
 │   ├── stack-lib.sh                ← Shared mode/instance helpers: EPHEM_MODE, compose files, filestore volumes
@@ -1702,8 +1828,11 @@ ephem-deploy/
   limited), and the database manager page is rate-limited separately
 - All traffic encrypted with HTTPS (TLS 1.2 and 1.3, forward secrecy and
   AEAD ciphers only), security headers on every response, the login session
-  cookie is always `Secure` and `HttpOnly`, SSL certificates renew
-  automatically
+  cookie is always `Secure` and `HttpOnly`, Let's Encrypt certificates
+  renew automatically
+- A certificate of your own (where Let's Encrypt cannot be used) is checked
+  before it is put in, its key is kept readable by root only, and ePHEM
+  warns from 30 days before it ends: renewing it is yours
 - Containers run with dropped capabilities and `no-new-privileges`; the
   office converter and its gate also have a read only filesystem
 - `bash manage.sh`, `v`, then `c` (Security check) shows every item above as it stands on

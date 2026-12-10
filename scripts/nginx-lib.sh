@@ -17,6 +17,11 @@
 # when it has one, and at the shared certificate that covers it otherwise.
 # scripts/split-certs.sh migrates such a server to one certificate each.
 #
+# Where Let's Encrypt cannot be used, the organisation brings a certificate
+# of its own (scripts/own-cert.sh): see "A certificate of your own" below.
+# Such a certificate is no Let's Encrypt one: the certbot functions here
+# (cert_lineages, issue_cert, delete_cert, ...) never see or touch it.
+#
 # Server-wide nginx settings live in .env and are rendered into every server
 # block, so they survive adding or removing a domain:
 #
@@ -109,13 +114,57 @@ for d in /etc/letsencrypt/live/*/; do
   e=$(openssl x509 -noout -enddate -in "$d/fullchain.pem" 2>/dev/null | sed "s/notAfter=//")
   [ -n "$s" ] && printf "%s\t%s\t%s\n" "$n" "$s" "$e"
 done
+# Certificates of your own (below): read only when there are any.
+if ls -d /etc/letsencrypt/own/*/ >/dev/null 2>&1; then python3 -I -c "$1"; fi
+echo "#scanned"
 '
 
-EPHEM_CERTS_TABLE=""
+# own/NAME <TAB> name name ... <TAB> end (seconds since 1970) <TAB> issuer
+_OWN_SCAN_PY='
+import datetime, glob, os, sys, warnings
+warnings.simplefilter("ignore")
+try:
+    from cryptography import x509
+except Exception:
+    sys.exit(0)
+def short(name):
+    for oid in (x509.NameOID.COMMON_NAME, x509.NameOID.ORGANIZATION_NAME):
+        found = name.get_attributes_for_oid(oid)
+        if found:
+            text = " ".join(str(found[0].value).split())
+            return "".join(ch for ch in text if ch.isprintable() and ch != chr(92)) or "?"
+    return "?"
+for d in sorted(glob.glob("/etc/letsencrypt/own/*/")):
+    try:
+        if not os.path.isfile(d + "privkey.pem"):
+            continue
+        cert = x509.load_pem_x509_certificate(open(d + "fullchain.pem", "rb").read())
+        names = cert.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+        end = getattr(cert, "not_valid_after_utc", None) or \
+            cert.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+        names = [n.lower() for n in names if n and all(ch.isalnum() or ch in "*.-" for ch in n)]
+        if names:
+            print("own/%s\t%s\t%d\t%s" % (os.path.basename(d.rstrip("/")),
+                  " ".join(names), int(end.timestamp()), short(cert.issuer)))
+    except Exception:
+        continue
+'
+
+EPHEM_CERTS_TABLE=""    # Let's Encrypt:  name, domains, expiry
+EPHEM_OWN_TABLE=""      # your own:       name, names, end, issuer
 certs_refresh() {
-    EPHEM_CERTS_TABLE="$(certbot_sh "$_CERT_SCAN_SH" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$')"
+    local raw
+    raw="$(dc run --rm -T --entrypoint sh certbot -c "$_CERT_SCAN_SH" scan "$_OWN_SCAN_PY" </dev/null 2>/dev/null | tr -d '\r')" || true
+    EPHEM_CERTS_TABLE="$(printf '%s\n' "$raw" | awk '!/^[[:space:]]*$/ && !/^own\// && !/^#/')"
+    EPHEM_OWN_TABLE="$(printf '%s\n' "$raw" | awk 'sub(/^own\//, "")')"
+    # The scan ran to its end: what it found is what there is, and the small
+    # file the warnings read is brought in line. No answer at all (a container
+    # that could not start) leaves that file as it is.
+    case "$raw" in *'#scanned'*) _own_stamp_write ;; esac
+    return 0
 }
-certs_ready() { [ -n "$EPHEM_CERTS_TABLE" ] || certs_refresh; }
+certs_ready() { [ -n "$EPHEM_CERTS_TABLE$EPHEM_OWN_TABLE" ] || certs_refresh; }
 
 cert_lineages() {  # every certificate name on this server
     certs_ready
@@ -189,6 +238,247 @@ reissue_cert() {  # reissue_cert LINEAGE EMAIL DOMAIN...
 
 delete_cert() {  # delete_cert LINEAGE — removes the cert AND its renewal job
     certbot_cli delete --cert-name "$1" --non-interactive
+}
+
+# ── A certificate of your own ─────────────────
+#
+# Where Let's Encrypt cannot be used (the internet does not reach the server,
+# or the organisation issues its own certificates), nginx serves a certificate
+# the administrator brings: scripts/own-cert.sh. It is kept in the same volume
+# as the Let's Encrypt ones, in a folder certbot never looks at:
+#
+#   /etc/letsencrypt/own/NAME/fullchain.pem   the certificate, then its chain
+#   /etc/letsencrypt/own/NAME/privkey.pem     its key
+#
+# NAME is the first name the certificate lists (a star spelled "wildcard").
+# nginx reads that volume already, so nothing about the containers changes.
+#
+# A domain is served with a certificate of your own when one covers it, and
+# with its Let's Encrypt certificate otherwise. "Covers": the certificate
+# lists the name, or lists *.rest for a name one level under it. When more
+# than one of yours covers a domain:
+#   1. one still in date goes before one past its end
+#   2. one that lists the name itself goes before one with a star
+#   3. of two alike, the one that ends later: so the next certificate takes
+#      over from the one it replaces, whatever name it is kept under
+# One of yours that is past its end also gives way to the domain's Let's
+# Encrypt certificate, where there is one. The choice is made when the config
+# is written (cert_dir_for); what nginx serves now is read back from that
+# config (active_certs), never worked out a second time.
+#
+# Nobody renews such a certificate but the people who brought it, so its end
+# is watched: own_cert_warning speaks from OWN_CERT_WARN_DAYS before it, on
+# the first screen of manage.sh and in the nightly backup log. It reads a
+# small file (nginx/own-certs.tsv, a copy of the table, written by every
+# scan) and nginx/active.conf: no container is started to draw a menu.
+OWN_CERT_STAMP="$EPHEM_ROOT/nginx/own-certs.tsv"
+OWN_CERT_WARN_DAYS=30
+
+_own_stamp_write() {
+    if [ -n "$EPHEM_OWN_TABLE" ]; then
+        printf '%s\n' "$EPHEM_OWN_TABLE" > "$OWN_CERT_STAMP" 2>/dev/null || true
+    else
+        rm -f "$OWN_CERT_STAMP" 2>/dev/null || true
+    fi
+    return 0
+}
+
+_own_field() {  # _own_field NAME COLUMN, from the table in memory
+    printf '%s\n' "$EPHEM_OWN_TABLE" | awk -F'\t' -v want="$1" -v n="$2" '$1 == want { print $n; exit }'
+}
+own_certs()          { certs_ready; printf '%s\n' "$EPHEM_OWN_TABLE" | awk -F'\t' '$1 != "" { print $1 }'; }
+own_cert_exists()    { certs_ready; [ -n "$(_own_field "$1" 1)" ]; }
+own_cert_names_of()  { certs_ready; _own_field "$1" 2; }    # may hold *.names
+own_cert_end_of()    { certs_ready; _own_field "$1" 3; }
+own_cert_issuer_of() { certs_ready; _own_field "$1" 4; }
+
+# The certificate of your own for DOMAIN, by the three rules above. Reads the
+# table in memory only. With a second argument, that certificate is left out
+# (what would serve the domain without it).
+_own_pick() {  # _own_pick DOMAIN [NOT-THIS-ONE] → NAME, or nothing and 1
+    printf '%s\n' "$EPHEM_OWN_TABLE" | awk -F'\t' -v d="$(printf '%s' "$1" | tr 'A-Z' 'a-z')" -v skip="${2:-}" \
+            -v now="$(date +%s)" '
+        BEGIN { dot = index(d, "."); rest = substr(d, dot + 1) }
+        $1 == "" || $1 == skip { next }
+        {
+            m = split($2, names, " "); kind = 0
+            for (i = 1; i <= m; i++) {
+                nm = tolower(names[i])
+                if (nm == d) { kind = 2; break }
+                if (substr(nm, 1, 2) == "*." && dot > 0 && substr(nm, 3) == rest) kind = 1
+            }
+            if (!kind) next
+            live = ($3 + 0 > now) ? 1 : 0
+            if (best == "" || live > blive || (live == blive && (kind > bkind || (kind == bkind && $3 + 0 > bend)))) {
+                best = $1; blive = live; bkind = kind; bend = $3 + 0
+            }
+        }
+        END { if (best == "") exit 1; print best }'
+}
+own_cert_for() { certs_ready; _own_pick "$@"; }
+own_cert_live_for() {  # the same, but only one that is still in date
+    local hit end
+    hit="$(own_cert_for "$@")" || return 1
+    end="$(_own_field "$hit" 3)"
+    [[ "$end" =~ ^[0-9]+$ ]] && [ "$end" -gt "$(date +%s)" ] || return 1
+    printf '%s' "$hit"
+}
+
+# Where nginx finds the certificate of DOMAIN, under /etc/letsencrypt: one of
+# your own that is in date, else its Let's Encrypt certificate, else one of
+# your own past its end (nginx needs a certificate to answer at all).
+cert_dir_for() {  # cert_dir_for DOMAIN → own/NAME or live/LINEAGE, or nothing and 1
+    local hit
+    if hit="$(own_cert_live_for "$1")"; then printf 'own/%s' "$hit"; return 0; fi
+    if hit="$(lineage_for_domain "$1")"; then printf 'live/%s' "$hit"; return 0; fi
+    if hit="$(own_cert_for "$1")"; then printf 'own/%s' "$hit"; return 0; fi
+    return 1
+}
+
+# What nginx serves each domain with now, as its config says:
+#   DOMAIN <TAB> own/NAME   or   DOMAIN <TAB> live/LINEAGE
+active_certs() {
+    [ -f "$NGINX_ACTIVE" ] || return 0
+    awk '
+        /^[[:space:]]*#/                        { next }
+        /^server[[:space:]]*\{/                 { names = ""; dir = "" }
+        /^[[:space:]]*server_name[[:space:]]/   { names = $0; sub(/.*server_name[[:space:]]*/, "", names); sub(/;.*/, "", names) }
+        /^[[:space:]]*ssl_certificate[[:space:]]/ {
+            dir = $0; sub(/.*\/etc\/letsencrypt\//, "", dir); sub(/\/fullchain\.pem.*/, "", dir)
+        }
+        /^}/ {
+            if (dir != "") {
+                n = split(names, a, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != "_") print a[i] "\t" dir
+            }
+            names = ""; dir = ""
+        }' "$NGINX_ACTIVE"
+}
+own_cert_serving() {  # own_cert_serving DOMAIN → the certificate of your own nginx serves it with, or nothing and 1
+    active_certs | awk -F'\t' -v d="$1" '$1 == d && index($2, "own/") == 1 { print substr($2, 5); hit = 1; exit } END { exit !hit }'
+}
+own_cert_users() {  # own_cert_users NAME → the domains nginx serves with it
+    active_certs | awk -F'\t' -v want="own/$1" '$2 == want { printf "%s%s", sep, $1; sep = " " }'
+}
+
+# Whole days left (0 on the last day, negative once it has expired).
+own_cert_days() {  # own_cert_days END
+    local left; left=$(( $1 - $(date +%s) ))
+    if [ "$left" -ge 0 ]; then echo $(( left / 86400 )); else echo $(( -((-left + 86399) / 86400) )); fi
+}
+own_cert_date() {  # own_cert_date END → 2027-01-31
+    date -u -d "@$1" +%F 2>/dev/null || date -u -r "$1" +%F 2>/dev/null || echo "?"
+}
+own_cert_state_text() {  # own_cert_state_text END → one line for a table
+    local days; days="$(own_cert_days "$1")"
+    if [ "$days" -lt 0 ]; then
+        printf 'EXPIRED on %s' "$(own_cert_date "$1")"
+    elif [ "$days" -lt "$OWN_CERT_WARN_DAYS" ]; then
+        printf '%s, in %s day(s): renew now' "$(own_cert_date "$1")" "$days"
+    else
+        printf '%s (%s days)' "$(own_cert_date "$1")" "$days"
+    fi
+}
+
+# The certificates of your own that nginx serves now, one line each:
+#   NAME <TAB> end <TAB> days left <TAB> the domains it serves
+# From the small file and nginx/active.conf, with no container started.
+own_certs_in_use() {
+    local EPHEM_OWN_TABLE name end doms
+    [ -s "$OWN_CERT_STAMP" ] || return 0
+    # nginx switched off since (Odoo on a port, or behind another machine):
+    # nothing here is served, whatever the files still say.
+    case "$(_env_val SERVER_ACCESS)" in direct|proxy) return 0 ;; esac
+    EPHEM_OWN_TABLE="$(cat "$OWN_CERT_STAMP" 2>/dev/null)" || return 0
+    while IFS=$'\t' read -r name _ end _; do
+        [ -n "$name" ] && [[ "$end" =~ ^[0-9]+$ ]] || continue
+        doms="$(own_cert_users "$name")"
+        [ -n "$doms" ] || continue
+        printf '%s\t%s\t%s\t%s\n' "$name" "$end" "$(own_cert_days "$end")" "$doms"
+    done <<< "$EPHEM_OWN_TABLE"
+    return 0
+}
+
+# The fewest days any of them has left; nothing when none is in use.
+own_cert_least_days() {
+    own_certs_in_use | awk -F'\t' 'NR == 1 || $3 + 0 < least { least = $3 + 0 } END { if (NR) print least }'
+}
+
+# The warning, as plain lines (the caller adds its own mark and indent).
+# Nothing while every certificate in use has OWN_CERT_WARN_DAYS or more left.
+own_cert_warning() {
+    local name end days doms any=0
+    while IFS=$'\t' read -r name end days doms; do
+        [ -n "$name" ] || continue
+        [ "$days" -lt "$OWN_CERT_WARN_DAYS" ] || continue
+        any=1
+        if [ "$days" -lt 0 ]; then
+            echo "The HTTPS certificate of $doms expired on $(own_cert_date "$end"): browsers refuse the site."
+        else
+            echo "The HTTPS certificate of $doms expires in $days day(s), on $(own_cert_date "$end")."
+        fi
+    done < <(own_certs_in_use)
+    [ "$any" = 1 ] || return 0
+    echo "It is your organisation's own, so nobody renews it but you: ask your authority"
+    echo "for the next one, then put it in:  bash scripts/own-cert.sh install NEW-FILES"
+    return 0
+}
+
+# Read the files of a certificate of your own and say whether nginx and the
+# browsers will take them: scripts/own-cert-check.py, run in the certbot
+# container (it carries Python and the certificate library; the host needs
+# nothing). The files go in through standard input, so the container needs no
+# access to where they are. With a STAGE folder the result is written there,
+# inside the certificate volume; with "-" nothing is written at all.
+own_cert_check() {  # own_cert_check STAGE|- "DOMAIN ..." FILE... → its lines; 0 good, 10 refused, else it could not run
+    local stage="$1" doms="$2" f; shift 2
+    local -a st
+    # shellcheck disable=SC2086  # the domains are separate words on purpose
+    for f in "$@"; do
+        printf 'EPHEM-FILE %s %s\n' "$(wc -c < "$f" | tr -d '[:space:]')" "${f##*/}"
+        cat "$f"
+    done | dc run --rm -T --entrypoint python3 certbot -I -c "$(cat "$EPHEM_ROOT/scripts/own-cert-check.py")" \
+               "$stage" $doms 2>/dev/null | tr -d '\r'
+    st=("${PIPESTATUS[@]}")
+    return "${st[1]}"
+}
+
+# The moves inside the volume. A new certificate first sits in a folder of
+# its own (.stage-N); own_cert_put moves it into place and keeps what was
+# there as .old-NAME, own_cert_undo brings that back, own_cert_commit drops
+# it. So a certificate nginx turns out to refuse never costs the one before.
+# own_cert_delete is for one nginx no longer names in its config.
+_own_safe_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; }
+own_cert_put() {  # own_cert_put NAME STAGE
+    _own_safe_name "$1" && [[ "$2" =~ ^\.stage-[0-9]+$ ]] || return 1
+    certbot_sh "set -e; cd /etc/letsencrypt/own; rm -rf '.old-$1'
+                if [ -d '$1' ]; then mv '$1' '.old-$1'; fi
+                mv '$2' '$1'; chmod 755 . '$1'"
+}
+own_cert_delete() {  # own_cert_delete NAME
+    _own_safe_name "$1" || return 1
+    certbot_sh "rm -rf '/etc/letsencrypt/own/$1' '/etc/letsencrypt/own/.old-$1'"
+}
+own_cert_undo() {  # own_cert_undo NAME
+    _own_safe_name "$1" || return 1
+    certbot_sh "set -e; cd /etc/letsencrypt/own; rm -rf '$1'
+                if [ -d '.old-$1' ]; then mv '.old-$1' '$1'; fi"
+}
+own_cert_commit() {  # own_cert_commit NAME
+    _own_safe_name "$1" || return 1
+    certbot_sh "rm -rf '/etc/letsencrypt/own/.old-$1'"
+}
+own_cert_unstage() { certbot_sh "rm -rf /etc/letsencrypt/own/.stage-*" >/dev/null 2>&1 || true; }
+
+# What nginx answers with for DOMAIN, asked on this server itself: the SHA-256
+# fingerprint of the certificate, lower case, no colons. Nothing when it
+# cannot be asked (no openssl on this server, nginx not answering).
+nginx_shows() {  # nginx_shows DOMAIN
+    command -v openssl >/dev/null 2>&1 || return 0
+    { timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$1" </dev/null 2>/dev/null || true; } \
+        | openssl x509 -noout -fingerprint -sha256 2>/dev/null \
+        | sed 's/.*=//' | tr -d ':\r\n' | tr 'A-F' 'a-f'
+    return 0
 }
 
 # ── nginx config ──────────────────────────────
@@ -462,8 +752,10 @@ _apply_dbmgr_block() {  # _apply_dbmgr_block FILE
 }
 
 # One HTTPS server block. Everything domain-specific is the server_name and
-# the two certificate paths; the rest is identical for every tenant.
-_render_https_block() {  # _render_https_block DOMAIN LINEAGE MAX_UPLOAD
+# the two certificate paths; the rest is identical for every tenant. The
+# certificate is named by its folder under /etc/letsencrypt (cert_dir_for):
+# live/NAME for a Let's Encrypt one, own/NAME for one of your own.
+_render_https_block() {  # _render_https_block DOMAIN CERT-FOLDER MAX_UPLOAD
     local d="$1" lin="$2" max="$3"
     cat <<NGINXEOF
 
@@ -474,8 +766,8 @@ server {
     server_name $d;
     server_tokens off;
 
-    ssl_certificate     /etc/letsencrypt/live/$lin/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$lin/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/$lin/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/$lin/privkey.pem;
     # Protocols, ciphers and sessions are set once for every server above.
 
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
@@ -734,14 +1026,15 @@ NGINXEOF
     # tenants offline — the failure that must never happen here.
     local missing=()
     for d in "${domains[@]}"; do
-        lineage_for_domain "$d" >/dev/null || missing+=("$d")
+        cert_dir_for "$d" >/dev/null || missing+=("$d")
     done
     if [ ${#missing[@]} -gt 0 ] && [ "${EPHEM_ALLOW_DROP:-0}" != "1" ]; then
         rm -f "$tmp"
         echo -e "  ${RED}✗${NC} No certificate found for: ${missing[*]}"
         echo -e "  ${RED}✗${NC} Nothing was changed — nginx keeps serving every domain it serves now."
         echo "     Certificates this server can see:"
-        cert_lineages | sed 's/^/       • /' | grep . || echo "       (none — could the certbot container not start?)"
+        { cert_lineages; own_certs | sed 's/$/   (your own)/'; } | sed 's/^/       • /' | grep . \
+            || echo "       (none — could the certbot container not start?)"
         echo "     Fix the certificate, or drop those domains deliberately with:"
         echo "       EPHEM_ALLOW_DROP=1 <the same command>"
         return 1
@@ -749,7 +1042,7 @@ NGINXEOF
 
     local served=()
     for d in "${domains[@]}"; do
-        if ! lin="$(lineage_for_domain "$d")"; then
+        if ! lin="$(cert_dir_for "$d")"; then
             echo -e "  ${YELLOW}!${NC} $d has no certificate — dropped (EPHEM_ALLOW_DROP=1)"
             continue
         fi

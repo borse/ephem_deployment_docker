@@ -862,6 +862,8 @@ PROXY_SEEN=""                # proxy: the one machine connected to Odoo now, pro
 CERT_ASKED=false             # nginx, no certificate yet: the HTTPS question was asked
 CERT_DOMAIN=""               # its answers, saved as DOMAIN and SSL_EMAIL in .env
 CERT_EMAIL=""
+CERT_SOURCE=letsencrypt      # or "own": the organisation's own certificate, from CERT_FILES
+CERT_FILES=()
 PROXY_BIND_HOST=""
 PROXY_FROM=""
 PROXY_DOMAIN=""
@@ -960,7 +962,7 @@ if [ "$MODE" = "server" ]; then
         proxy)  NOW_PROXY="  ${CYAN}← this server now${NC}" ;;
         direct) NOW_DIRECT="  ${CYAN}← this server now${NC}" ;;
     esac
-    echo -e "  ${BOLD}1)${NC} Reverse proxy (nginx) on this server  — production: your domain and HTTPS (Let's Encrypt), on ports 80/443$NOW_NGINX"
+    echo -e "  ${BOLD}1)${NC} Reverse proxy (nginx) on this server  — production: your domain and HTTPS (Let's Encrypt, or your own certificate), on ports 80/443$NOW_NGINX"
     echo -e "  ${BOLD}2)${NC} Reverse proxy on another machine (nginx, Apache, etc.)  — production: that machine holds the domain and HTTPS, this server runs Odoo only$NOW_PROXY"
     echo "     Setup gives you a ready config file for nginx or Apache: you copy it to that machine."
     echo "     Using another proxy? Use that file as an example."
@@ -1159,6 +1161,10 @@ if [ "$MODE" = "server" ]; then
     # .env exists, and scripts/ssl-setup.sh runs at the end, when nginx is up.
     # Before this a new server started on plain HTTP and the first database,
     # with its passwords, could be created before anyone ran ssl-setup.sh.
+    # The certificate is a Let's Encrypt one, or the organisation's own where
+    # Let's Encrypt cannot be used (the internet does not reach the server,
+    # or certificates come from its own authority): then its files are asked
+    # for, and scripts/own-cert.sh checks them and puts them in at the end.
     if [ "$SERVER_ACCESS" = nginx ] && ! grep -Eq '^[^#]*ssl_certificate' nginx/active.conf 2>/dev/null; then
         CERT_ASKED=true
         CERT_EMAIL=$(env_get SSL_EMAIL)
@@ -1168,10 +1174,11 @@ if [ "$MODE" = "server" ]; then
             if nginx_lib valid_domain "$d" && ! nginx_lib valid_ipv4 "$d"; then CERT_DOMAIN="${CERT_DOMAIN:+$CERT_DOMAIN,}$d"; fi
         done
         echo ""
-        echo "HTTPS (a free Let's Encrypt certificate, renewed by itself):"
-        echo "  it needs a domain name whose DNS record points at this server, and ports"
-        echo "  80 and 443 reachable from the internet. Without a domain the site is plain"
-        echo "  HTTP on the server's address: every password crosses the network readable."
+        echo "HTTPS needs a domain name for this server. Its certificate is then a free"
+        echo "  Let's Encrypt one, renewed by itself (the internet must reach this server"
+        echo "  on ports 80 and 443), or your organisation's own: asked after the name."
+        echo "  Without a domain the site is plain HTTP on the server's address: every"
+        echo "  password crosses the network readable."
         if [ -n "$CERT_DOMAIN" ]; then HINT="Enter keeps $CERT_DOMAIN, 'none' for plain HTTP"; else HINT="Enter = none yet, plain HTTP"; fi
         while :; do
             read -p "Domain name of this server [$HINT]: " ANSWER
@@ -1192,7 +1199,62 @@ if [ "$MODE" = "server" ]; then
             CERT_DOMAIN="$(printf '%s' "$ANSWER" | tr ' ' ',')"
             break
         done
-        if [ -n "$CERT_DOMAIN" ]; then
+        # Which certificate. With the organisation's own, its files: looked at
+        # here only as far as this can be done before Docker is there (they
+        # exist, a key is among them, the key is not locked); the full check
+        # is scripts/own-cert.sh, at the end. No answer for the files goes
+        # back to the choice.
+        while [ -n "$CERT_DOMAIN" ]; do
+            echo ""
+            echo "The certificate for $CERT_DOMAIN:"
+            echo "  1) Let's Encrypt: free, issued and renewed by itself. The domain must point"
+            echo "     at this server, and the internet must reach it on ports 80 and 443."
+            echo "  2) Your organisation's own: you give its files. For a server the internet"
+            echo "     does not reach, or where certificates come from your own authority."
+            echo "     Renewing it is yours; ePHEM warns you 30 days before it ends."
+            read -p "Choice [1]: " ANSWER
+            case "${ANSWER:-1}" in
+                1) CERT_SOURCE=letsencrypt; break ;;
+                2) CERT_SOURCE=own ;;
+                *) echo -e "${RED}✗${NC} 1 or 2."; continue ;;
+            esac
+            echo ""
+            echo "  The files, as your authority gave them: the certificate, its key (without a"
+            echo "  passphrase) and the authority's chain file when there is one. Any order;"
+            echo "  one file that holds them all works too."
+            read -r -p "Paths of the files on this server, separated by spaces [Enter = back to the choice]: " ANSWER
+            CERT_FILES=()
+            BAD=""; LOCKED=""; KEY_SEEN=""; BINARY=""
+            for f in $ANSWER; do
+                f="${f/#\~/$HOME}"
+                if [ ! -f "$f" ] || [ ! -r "$f" ] || [ ! -s "$f" ]; then BAD="$BAD $f"; continue; fi
+                CERT_FILES+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")")
+                if ! grep -q -e '-----BEGIN' "$f" 2>/dev/null; then BINARY=1; fi
+                if grep -q 'PRIVATE KEY-----' "$f" 2>/dev/null; then KEY_SEEN=1; fi
+                if grep -q 'ENCRYPTED' "$f" 2>/dev/null; then LOCKED="$f"; fi
+            done
+            if [ ${#CERT_FILES[@]} -eq 0 ] && [ -z "$BAD" ]; then continue; fi
+            if [ -n "$BAD" ]; then
+                echo -e "${RED}✗${NC} Not a file this user can read (or empty):$BAD"
+                continue
+            fi
+            if [ -n "$LOCKED" ]; then
+                echo -e "${RED}✗${NC} The key in $LOCKED is locked with a passphrase, and nginx cannot ask for it."
+                echo "   Take the passphrase off, into a new file (it asks for the passphrase once):"
+                echo "     openssl pkey -in $LOCKED -out key-open.pem"
+                echo "   Then give key-open.pem in place of the locked one."
+                continue
+            fi
+            if [ -z "$KEY_SEEN" ] && [ -z "$BINARY" ]; then
+                echo -e "${RED}✗${NC} None of these files holds the key. The key was made together with the"
+                echo "   request to the authority; it starts with -----BEGIN PRIVATE KEY-----."
+                continue
+            fi
+            break
+        done
+        if [ -n "$CERT_DOMAIN" ] && [ "$CERT_SOURCE" = own ]; then
+            echo -e "${GREEN}✓${NC} HTTPS for $CERT_DOMAIN with your own certificate is set up at the end of this run"
+        elif [ -n "$CERT_DOMAIN" ]; then
             while :; do
                 read -p "Email for the certificate's expiry notices (a team mailbox)${CERT_EMAIL:+ [Enter keeps $CERT_EMAIL]}: " ANSWER
                 ANSWER="${ANSWER:-$CERT_EMAIL}"
@@ -2334,7 +2396,7 @@ SSHEOF
 fi
 
 # ── Scripts ───────────────────────────────────
-for script in scripts/backup.sh scripts/ssl-setup.sh scripts/add-domain.sh \
+for script in scripts/backup.sh scripts/ssl-setup.sh scripts/add-domain.sh scripts/own-cert.sh \
               scripts/remove-domain.sh scripts/split-certs.sh scripts/nginx-lib.sh \
               scripts/duplicate-db.sh scripts/update-modules.sh \
               scripts/request-addons-access.sh scripts/clone-addons.sh \
@@ -3073,10 +3135,20 @@ if [ "$MODE" != server ]; then
 fi
 
 # ── Server, nginx: HTTPS in this same run ──
-# The domain given at the top. A name with no DNS record at all is not sent
-# to Let's Encrypt: that attempt is certain to fail, and it counts the
-# failures (five an hour for one name).
-if [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = nginx ] && [ -n "$CERT_DOMAIN" ] \
+# The domain given at the top. With the organisation's own certificate its
+# files are checked and put in (scripts/own-cert.sh): Let's Encrypt is not
+# asked, and no DNS record is looked at. Otherwise: a name with no DNS record
+# at all is not sent to Let's Encrypt: that attempt is certain to fail, and
+# it counts the failures (five an hour for one name).
+if [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = nginx ] && [ -n "$CERT_DOMAIN" ] && [ "$CERT_SOURCE" = own ] \
+   && ! grep -Eq '^[^#]*ssl_certificate' nginx/active.conf 2>/dev/null; then
+    echo ""
+    echo "Turning HTTPS on for $CERT_DOMAIN with your own certificate…"
+    if ! bash scripts/own-cert.sh install "$CERT_DOMAIN" "${CERT_FILES[@]}"; then
+        echo -e "${YELLOW}!${NC} No HTTPS yet: the site stays on plain HTTP. When the cause above is fixed:"
+        echo "   bash scripts/own-cert.sh install $CERT_DOMAIN ${CERT_FILES[*]}"
+    fi
+elif [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = nginx ] && [ -n "$CERT_DOMAIN" ] \
    && ! grep -Eq '^[^#]*ssl_certificate' nginx/active.conf 2>/dev/null; then
     echo ""
     CERT_READY=""; CERT_WAIT=""
@@ -3242,6 +3314,13 @@ else
         echo "  • Add your domains:         bash manage.sh   then w (Web access), a"
         echo "  • Create/restore databases: bash manage.sh   then d (Databases and backups), n or r"
         echo "  • Set up automatic backups: crontab -e   (README → Backups)"
+    elif [ -n "$ENV_DOMAIN" ] && [ "$CERT_SOURCE" = own ]; then
+        echo "Your site is available at:"
+        echo "  http://$ENV_DOMAIN  (plain HTTP: your certificate was not put in, see above)"
+        echo ""
+        echo -e "${YELLOW}Until it is, every password crosses the network readable:${NC} do not create"
+        echo "the database or log in yet. With the right files:"
+        echo "  bash scripts/own-cert.sh install $ENV_DOMAIN FILE [FILE...]"
     elif [ -n "$ENV_DOMAIN" ]; then
         echo "Your site is available at:"
         echo "  http://$ENV_DOMAIN  (plain HTTP: the certificate was not issued, see above)"
@@ -3249,6 +3328,8 @@ else
         echo -e "${YELLOW}Until it is, every password crosses the network readable:${NC} do not create"
         echo "the database or log in yet. Once the DNS record points at this server and"
         echo "ports 80 and 443 are open, run this setup again: it asks Let's Encrypt again."
+        echo "(Where the internet cannot reach this server: setup again, and choose your"
+        echo "organisation's own certificate.)"
     else
         echo "Your site is available at:"
         echo "  http://$SERVER_IP  (no domain, plain HTTP)"

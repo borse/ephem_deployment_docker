@@ -102,10 +102,21 @@ What it delivers:
    ePHEM can carry**: 12 characters or more, from letters, digits and
    `_ . ~ + = @ % ^ , : / -`. Setup refused other signs at its own
    question, after the administrator had already set them.
+18. **HTTPS with a certificate of your own.** Until now the nginx on the
+   server could only use Let's Encrypt, which has to reach the server from
+   the internet: a server on an internal network, or an organisation that
+   must use its own authority, had no supported way to HTTPS. Setup now
+   asks which certificate (Enter keeps Let's Encrypt), and
+   `bash scripts/own-cert.sh` (menu: `w`, then `o`) puts your own in, renews
+   it and removes it. The files are checked before anything changes, a
+   refusal leaves the server as it was, and from 30 days before the
+   certificate ends the menu and the nightly backup log say so. Servers
+   on Let's Encrypt are not touched, and both kinds can serve different
+   domains of one server.
 
-Full description: README → Where the database is, and ePHEM Custom Modules
-for 13 and 14. For the administrator of the database server: HARDENING.md,
-section 5d.
+Full description: README → Where the database is, ePHEM Custom Modules
+for 13 and 14, and A certificate of your own for 18. For the administrator
+of the database server: HARDENING.md, section 5d.
 
 ## Steps (run on each server)
 
@@ -148,6 +159,10 @@ bash manage.sh        # v (Status and checks), then c (Security check)
 
 # Which way the modules come from GitHub (a Port 443 line: port 22 is closed here)
 grep -A2 '^Host github-ephem-addons' ~/.ssh/config
+
+# Certificates of your own, if you put any in (a server on Let's Encrypt
+# only: expect "No certificate of your own on this server")
+bash scripts/own-cert.sh list
 ```
 
 Then open ePHEM in two browsers as two users and send a chat message from
