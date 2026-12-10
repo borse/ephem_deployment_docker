@@ -1336,10 +1336,11 @@ shut it down first, or both will act as the same database.
 **The logins come with it.** A database from a developer's machine often
 still has `admin` with the password `admin`. On a server, restore tries
 the passwords everybody knows on the users of what it has just restored
-(the login itself, `admin`, and a few more for administrators), lists the
-logins that open, and offers a random password for each, shown once. The
-Security check (`v`, then `c`) does the same for every database whenever
-you run it.
+(the login itself, `admin`, and a few more for administrators) and warns
+of each login that opens. The Security check (`v`, then `c`) does the same
+for every database whenever you run it. Neither changes a password: give
+such a login a new one in Odoo (Settings, Users, the user, Action, Change
+Password).
 
 **Migrating a tenant between servers:** copy the snapshot folder to the new
 server. Land it in `backups/` and it shows up in the Restore list on its own;
@@ -1881,8 +1882,8 @@ ephem-deploy/
   limited), and the database manager page is rate-limited separately
 - A login that opens with a password everybody knows (`admin` with the
   password `admin`, in a database restored from a developer's machine) is
-  looked for by the restore and by the Security check, which offer a
-  random password for it. The check also says, for each database, whether
+  looked for by the restore and by the Security check, which warn of it
+  and change nothing. The check also says, for each database, whether
   new passwords have a minimum length and which administrators sign in
   without a second factor (HARDENING.md, section 5)
 - All traffic encrypted with HTTPS (TLS 1.2 and 1.3, forward secrecy and

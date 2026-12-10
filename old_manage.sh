@@ -2145,12 +2145,11 @@ security_host() {
 
 # ── Sign-in to the databases ──────────────────
 # The lines of scripts/stack-lib.sh (db_signin_logins, db_signin_rules) in
-# the colours of the check. SIGNIN_OPEN is left holding the logins of this
-# database that open with a password everybody knows.
-SIGNIN_OPEN=()
+# the colours of the check. A login that opens with a password everybody
+# knows is listed with a warning and where to change it. Nothing is changed
+# and nothing is asked here: a password is changed by a person, in Odoo.
 signin_show() {  # signin_show DB logins|rules
-    local db="$1" what="${2:-logins}" tag a b c
-    SIGNIN_OPEN=()
+    local db="$1" what="${2:-logins}" tag a b c open=0
     while IFS=$'\t' read -r tag a b c; do
         case "$tag" in
             ok)   printf '  %b✓%b %s\n' "$GREEN" "$NC" "$a" ;;
@@ -2158,45 +2157,16 @@ signin_show() {  # signin_show DB logins|rules
             bad)  printf '  %b✗%b %s\n' "$RED" "$NC" "$a" ;;
             note) printf '  %b→%b %s\n' "$CYAN" "$NC" "$a" ;;
             more) printf '     %s\n' "$a" ;;
-            open) SIGNIN_OPEN+=("$a")
+            open) open=$((open + 1))
                   [ "$b" = "$a" ] && b="$b (the login itself)"
                   [ "$c" = t ] && b="$b, an administrator"
                   printf '       %-22s password: %s\n' "$a" "$b" ;;
         esac
     done < <(if [ "$what" = rules ]; then db_signin_rules "$db"; else db_signin_logins "$db"; fi)
-}
-
-# The offer to close the logins signin_show found open: a random password
-# for each, shown once. A restore asks with yes as the answer of Enter (the
-# database has just arrived, nobody works in it yet); the check with no.
-signin_close() {  # signin_close DB Y|N
-    local db="$1" def="${2:-N}" ans out login pw n
-    [ "${#SIGNIN_OPEN[@]}" -gt 0 ] || return 0
-    echo "     Anyone who can open the sign-in page of this server can use them."
-    if [ "$def" = Y ]; then
-        read -r -p "  Give each of them a random password now (recommended)? [Y/n]: " ans
-        [[ "${ans:-Y}" =~ ^[Nn]$ ]] && ans=no
-    else
-        read -r -p "  Give each of them a random password now? [y/N]: " ans
-        [[ "${ans:-N}" =~ ^[Yy]$ ]] || ans=no
-    fi
-    if [ "$ans" = no ]; then
-        echo "  Left as they are. Change them in Odoo: Settings, Users, the user, Action, Change Password."
-        return 0
-    fi
-    echo -e "  ${CYAN}→${NC} Setting them through Odoo (some seconds)"
-    if out="$(db_new_passwords "$db" "${SIGNIN_OPEN[@]}")" && [ -n "$out" ]; then
-        echo -e "  ${GREEN}✓${NC} New passwords for '$db'. Shown here once and kept nowhere:"
-        while IFS=$'\t' read -r login pw; do
-            printf '       %-22s %b%s%b\n' "$login" "$BOLD$GREEN" "$pw" "$NC"
-        done <<< "$out"
-        n="$(printf '%s\n' "$out" | grep -c . || true)"
-        [ "$n" -lt "${#SIGNIN_OPEN[@]}" ] && echo -e "  ${YELLOW}!${NC} $(( ${#SIGNIN_OPEN[@]} - n )) of them could not be changed from here: change those in Odoo (Settings, Users)."
-        echo "     Whoever signs in with one of them should choose a password of their own."
-    else
-        echo -e "  ${RED}✗${NC} They could not be changed from here. Change them in Odoo now:"
+    if [ "$open" -gt 0 ]; then
+        echo "     Anyone who can open the sign-in page of this server can sign in with them."
+        echo "     Nothing was changed. Give each a new password in Odoo:"
         echo "     Settings, Users, the user, Action, Change Password."
-        return 1
     fi
 }
 
@@ -2208,7 +2178,6 @@ security_signin() {
         echo -e "  ${CYAN}→${NC} the database is not running: not looked at"
         return 0
     fi
-    # Read into a list first: the questions below read the keyboard.
     while IFS= read -r d; do [ -n "$d" ] && dbs+=("$d"); done < <(list_dbs)
     if [ "${#dbs[@]}" -eq 0 ]; then
         echo -e "  ${CYAN}→${NC} no database yet"
@@ -2219,24 +2188,22 @@ security_signin() {
             echo -e "  ${CYAN}→${NC} $d: not an Odoo database, nothing to ask"
             continue
         fi
-        # The offer right under the logins it is about, then the rest.
         signin_show "$d" logins
-        signin_close "$d" N || true
         signin_show "$d" rules
     done
 }
 
 # After a restore: the database came from somewhere else, with the logins it
 # had there. One that opens with a password everybody knows (a developer's
-# admin with the password admin) must not stay on a server people reach
-# from outside. A developer machine is left alone: there it is normal.
+# admin with the password admin) should not stay on a server people reach
+# from outside, so it is said. A developer machine is left alone: there it
+# is normal.
 restored_logins_check() {  # restored_logins_check DB
     [ "$EPHEM_MODE" = server ] || return 0
     db_is_odoo "$1" || return 0
     echo ""
     echo -e "  ${CYAN}→${NC} Trying the passwords everybody knows on the logins of '$1' (some seconds)"
     signin_show "$1" logins
-    signin_close "$1" Y || true
 }
 
 menu_security() {

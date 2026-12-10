@@ -136,11 +136,12 @@ What it delivers:
    the login it started with: `admin`, password `admin`. On a server
    people reach from outside, whoever tries it is an administrator, and
    nothing said so. Restore (`bash manage.sh`, `d`, then `r`) now tries
-   such passwords on the users of what it has just restored and offers a
-   random password for each login that opens. The Security check (`v`,
-   then `c`) does the same for every database, and says for each one
-   whether new passwords have a minimum length and which administrators
-   sign in without a second factor. Run it once after this update.
+   such passwords on the users of what it has just restored and warns of
+   each login that opens. The Security check (`v`, then `c`) does the same
+   for every database, and says for each one whether new passwords have a
+   minimum length and which administrators sign in without a second
+   factor. Both only warn: a password is changed in Odoo, by a person. Run
+   the check once after this update.
 
 Full description: README → Where the database is, ePHEM Custom Modules
 for 13 and 14, A certificate of your own for 18, Backups ("A post-quantum
@@ -221,8 +222,9 @@ age --version; ls -l /usr/local/bin/age 2>/dev/null
 
 # Sign-in (21): the Security check above has a part "Sign-in to the
 # databases". Expect no ✗ there. A ✗ names a login that opens with a
-# password everybody knows: answer y to give it a random one. It takes
-# some seconds for each database.
+# password everybody knows: give it a new one in Odoo (Settings, Users,
+# the user, Action, Change Password). The check changes nothing itself.
+# It takes some seconds for each database.
 ```
 
 Then open ePHEM in two browsers as two users and send a chat message from

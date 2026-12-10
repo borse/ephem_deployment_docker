@@ -4,9 +4,10 @@
 #
 # A database restored from a developer's machine, or made by hand, still has
 # the login it started with: admin, password admin. The Security check and
-# the restore look for such logins, and the check also says whether there is
-# a rule for new passwords and whether the administrators use a second
-# factor. Three parts, in throwaway containers on a network of their own;
+# the restore look for such logins and warn; the check also says whether
+# there is a rule for new passwords and whether the administrators use a
+# second factor. Neither changes a password: that is for a person to do, in
+# Odoo. Three parts, in throwaway containers on a network of their own;
 # nothing of a running stack is touched.
 #
 #  1. scripts/weak-logins.py alone, on stored passwords made here: which
@@ -17,12 +18,12 @@
 #     by the app image, on a real PostgreSQL: the logins found open (and that
 #     Odoo itself agrees), with Odoo running and with Odoo stopped; the lines
 #     about the password rule and the second factor for each state of the
-#     settings; new random passwords set through the Odoo shell, also for a
-#     login with quotes in it.
+#     settings.
 #
-#  3. The screens of old_manage.sh: what a restore says and asks, that "no"
-#     changes nothing, that a developer machine is left alone, and the part
-#     of the Security check.
+#  3. The screens of old_manage.sh: what a restore and the Security check
+#     say, that they ask nothing and leave every stored password as it is,
+#     that a developer machine is left alone, and what the check says once
+#     the passwords have been changed in Odoo.
 #
 # Needs: docker, python3; images borrs/ephem (the app image) and
 # postgres:16-alpine (pulled if missing).
@@ -259,7 +260,7 @@ yes "a database whose settings cannot be read gets a note" "$out" "note${TAB}pla
 
 # ── 3. The screens ────────────────────────────
 echo ""
-echo "3. What a restore and the Security check say and ask"
+echo "3. What a restore and the Security check say"
 # The functions of old_manage.sh, taken from the file as they are.
 eval "$(sed -n '/^# ── Sign-in to the databases/,/^menu_security() {/p' "$REPO/old_manage.sh" | sed '$d')"
 if declare -f restored_logins_check >/dev/null && declare -f security_signin >/dev/null; then
@@ -267,6 +268,15 @@ if declare -f restored_logins_check >/dev/null && declare -f security_signin >/d
 else
     bad "old_manage.sh no longer has the sign-in block where this test looks for it"
 fi
+if grep -Eq 'read -r|odoo shell|\.password *=' <<< "$(declare -f signin_show security_signin restored_logins_check | grep -v 'while IFS=')"; then
+    bad "the sign-in screens ask something or set a password"
+else
+    ok "the sign-in screens hold no question and nothing that sets a password"
+fi
+
+# One fingerprint of every stored password: the screens must leave it as it is.
+prints() { sql "SELECT md5(string_agg(login || ':' || COALESCE(password, ''), ',' ORDER BY id)) FROM res_users"; }
+first() { printf '%s\n' "$out" | grep -nF -- "$1" | head -n1 | cut -d: -f1; }
 
 # shellcheck disable=SC2034  # read by restored_logins_check
 EPHEM_MODE=dev
@@ -277,84 +287,56 @@ EPHEM_MODE=server
 out="$(restored_logins_check plain_t </dev/null 2>&1 | plain)"
 is "nor for a database that is not Odoo's" "$out" ""
 
+# A restore. One answer is waiting on the keyboard, for the question the
+# menu asks next (restart Odoo?): the warning must not take it.
+before="$(prints)"
 : > "$T/compose.log"
-out="$(restored_logins_check "$DB" <<< "n" 2>&1 | plain)"
+out="$( { restored_logins_check "$DB" 2>&1 | plain; IFS= read -r left; echo "left on the keyboard: ${left:-}"; } <<< "the next answer")"
 yes "after a restore: the open logins are listed" "$out" "✗ $DB: 4 logins open with a password everybody knows:"
 yes "admin, with its password and that it is an administrator" "$out" "password: admin (the login itself), an administrator"
 yes "the one with another well known password" "$out" "password: odoo, an administrator"
-yes "what such a login means is said before the question" "$out" "Anyone who can open the sign-in page of this server can use them."
-yes "answered no: left, with where to change them" "$out" "Left as they are. Change them in Odoo"
-no  "no Odoo shell was started for a no" "$(cat "$T/compose.log")" "run-shell"
-yes "and nothing was changed" "$(db_weak_logins "$DB")" "open${TAB}admin${TAB}admin${TAB}t"
+yes "what such a login means is said" "$out" "Anyone who can open the sign-in page of this server can sign in with them."
+yes "that nothing was changed, and that a person changes them" "$out" "Nothing was changed. Give each a new password in Odoo:"
+yes "and where" "$out" "Settings, Users, the user, Action, Change Password."
+yes "nothing is asked: the next answer is still on the keyboard" "$out" "left on the keyboard: the next answer"
+is  "no stored password was touched" "$(prints)" "$before"
+no  "no Odoo shell was started" "$(cat "$T/compose.log")" "run-shell"
+yes "the logins open as before" "$(db_weak_logins "$DB")" "open${TAB}admin${TAB}admin${TAB}t"
 
-out="$(restored_logins_check "$DB" <<< "" 2>&1 | plain)"
-yes "answered with Enter: new passwords, shown once" "$out" "✓ New passwords for '$DB'. Shown here once and kept nowhere:"
-newpw() { printf '%s\n' "$out" | awk -v l="$1" '$1 == l && length($NF) == 24 { print $NF }' | tail -n1; }
-ADMIN_PW="$(newpw admin)"; CLERK_PW="$(newpw clerk)"
-BRIEN_PW="$(printf '%s\n' "$out" | grep -F "o'brien \"x\"" | awk 'length($NF) == 24 { print $NF }' | tail -n1)"
-is "a password of 24 characters for admin" "${#ADMIN_PW}" 24
-is "one for the login with quotes in it" "${#BRIEN_PW}" 24
-if [ -n "$ADMIN_PW" ] && [ "$ADMIN_PW" != "$CLERK_PW" ]; then ok "each login its own"; else bad "two logins were given the same password, or none"; fi
-after="$(db_weak_logins "$DB")"
-no  "afterwards no login opens with a known password" "$after" "open${TAB}"
-yes "and all five were tried again" "$after" "tested${TAB}5${TAB}5${TAB}0"
-cred="$(oshell <<PY
-from odoo.exceptions import AccessDenied
-def opens(login, pw):
-    u = env['res.users'].search([('login', '=', login)])
-    try:
-        u.with_user(u)._check_credentials({'type': 'password', 'login': login, 'password': pw}, {'interactive': False})
-        return 'yes'
-    except AccessDenied:
-        return 'no'
-print('ephem-cred', opens('admin', 'admin'), opens('admin', '$ADMIN_PW'), opens('o\'brien "x"', 'o\'brien "x"'), opens('o\'brien "x"', '$BRIEN_PW'), opens('nurse', 'a-long-one-nobody-guesses-41'))
-PY
-)"
-yes "Odoo itself: the old ones refused, the new ones accepted, the user who was fine untouched" "$cred" "ephem-cred no yes no yes yes"
-
-out="$(db_new_passwords "$DB" nobody-by-that-name clerk)"
-no  "a login that does not exist is not reported as changed" "$out" "nobody-by-that-name"
-yes "the one next to it is" "$out" "clerk${TAB}"
-is  "nothing to change: nothing done, no error" "$(db_new_passwords "$DB"; echo "rc=$?")" "rc=0"
-
-# The part of the Security check: every database, and no question when
-# nothing is open.
+# The part of the Security check: every database, the warning under the
+# logins it is about, then the rule and the second factor.
 sql "UPDATE res_users SET totp_secret = NULL" >/dev/null
-out="$(security_signin <<< "" 2>&1 | plain)"
-yes "the check: the database's logins are fine now" "$out" "✓ $DB: none of its 5 users opens with a password everybody knows"
+before="$(prints)"
+: > "$T/compose.log"
+out="$( { security_signin 2>&1 | plain; IFS= read -r left; echo "left on the keyboard: ${left:-}"; } <<< "the next answer")"
+yes "the check: the same four logins" "$out" "✗ $DB: 4 logins open with a password everybody knows:"
+yes "with the same warning" "$out" "Nothing was changed. Give each a new password in Odoo:"
 yes "the password rule is on the same screen" "$out" "✓ $DB: a new password needs 12 characters or more"
 yes "and the administrators without a second factor" "$out" "! $DB: 2 of 2 administrators sign in with a password alone: admin, second"
+yes "how to turn the second factor on is said in words that fit one administrator or several" "$out" "To turn it on: Preferences (in the menu under the user's name), Account Security, Two-factor authentication"
 yes "a database that is not Odoo's is passed over, by name" "$out" "→ plain_t: not an Odoo database, nothing to ask"
-no  "nothing is asked when nothing is open" "$out" "random password"
+if [ "$(first "Nothing was changed.")" -lt "$(first "a new password needs")" ] 2>/dev/null; then
+    ok "the warning comes right under the logins, before the lines about the rules"
+else
+    bad "the warning is not under the logins it is about"
+fi
+yes "the check asks nothing either" "$out" "left on the keyboard: the next answer"
+is  "and touches no stored password" "$(prints)" "$before"
+no  "nor starts an Odoo shell" "$(cat "$T/compose.log")" "run-shell"
 
-# One login open again: the check lists it and asks, with no as the answer of
-# Enter. (The rule for new passwords is lifted while the weak one is set: it
-# refuses it, as it should.)
-sql "UPDATE ir_config_parameter SET value = '0' WHERE key = 'auth_password_policy.minlength'" >/dev/null
+# The passwords changed by a person, in Odoo: the check then has nothing to warn about.
 oshell >/dev/null <<'PY'
-env['res.users'].search([('login', '=', 'clerk')]).password = 'clerk'
+for login in ('admin', 'second', 'clerk', 'o\'brien "x"'):
+    env['res.users'].search([('login', '=', login)]).password = 'a-password-of-their-own-%d' % len(login)
 env.cr.commit()
 PY
-sql "UPDATE ir_config_parameter SET value = '12' WHERE key = 'auth_password_policy.minlength'" >/dev/null
-: > "$T/compose.log"
-out="$(security_signin <<< "" 2>&1 | plain)"
-yes "the check: one login open, named" "$out" "✗ $DB: 1 login opens with a password everybody knows:"
-yes "it asks, and Enter leaves the login as it is" "$out" "Left as they are."
-first() { printf '%s\n' "$out" | grep -nF -- "$1" | head -n1 | cut -d: -f1; }
-if [ "$(first "Left as they are.")" -lt "$(first "a new password needs")" ] 2>/dev/null; then
-    ok "the question comes right under the logins, before the lines about the rules"
-else
-    bad "the question is not under the logins it is about"
-fi
-yes "how to turn the second factor on is said in words that fit one administrator or several" "$out" "To turn it on: Preferences (in the menu under the user's name), Account Security, Two-factor authentication"
-no  "and starts no Odoo shell" "$(cat "$T/compose.log")" "run-shell"
-out="$(security_signin <<< "y" 2>&1 | plain)"
-yes "answered yes: a new password for it" "$out" "✓ New passwords for '$DB'."
-no  "and the login is closed" "$(db_weak_logins "$DB")" "open${TAB}"
+out="$(security_signin </dev/null 2>&1 | plain)"
+yes "once they are changed in Odoo the check says the logins are fine" "$out" "✓ $DB: none of its 5 users opens with a password everybody knows"
+no  "and warns of nothing" "$out" "Nothing was changed."
 
 db_state() { echo stopped; }
-out="$(security_signin <<< "" 2>&1 | plain)"
-yes "with the database stopped the check says so and asks nothing" "$out" "the database is not running: not looked at"
+out="$(security_signin </dev/null 2>&1 | plain)"
+yes "with the database stopped the check says so" "$out" "the database is not running: not looked at"
 
 echo ""
 echo "$PASS passed, $FAIL failed"

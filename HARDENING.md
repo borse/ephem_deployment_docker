@@ -156,12 +156,14 @@ timedatectl    # "NTP service: active" must appear
   the login it started with: `admin`, password `admin`. Whoever tries it
   on the sign-in page is an administrator. Restore (`bash manage.sh`, `d`,
   then `r`) tries such passwords on the users of what it has just restored
-  and offers a random password for each login that opens; a database made
-  from the menu (`d`, then `n`) gets a random one from the start. The
-  Security check does the same for every database, at any time. What is
-  tried: the login itself and `admin` for every user who works in the
-  application, and a few more of the first guesses for administrators.
-  It is not a test of how strong the other passwords are.
+  and warns of each login that opens. The Security check does the same for
+  every database, at any time. Neither changes a password: do that in
+  Odoo, *Settings → Users → the user → Action → Change Password*. (A
+  database made from the menu, `d` then `n`, has a random password for
+  `admin` from the start.) What is tried: the login itself and `admin` for
+  every user who works in the application, and a few more of the first
+  guesses for administrators. It is not a test of how strong the other
+  passwords are.
 - **Two-factor authentication** for every admin user: *Preferences →
   Account Security → Two-factor authentication*. Make it policy. To ask it
   of everybody instead of trusting each one: install the module *2FA by
@@ -171,17 +173,17 @@ timedatectl    # "NTP service: active" must appear
 - **Password policy:** install the module *Password Policy*
   (`auth_password_policy`), then *Settings → General Settings → Permissions
   → Minimum Password Length*: 12 or more.
-
-The Security check (`bash manage.sh`, `v`, then `c`) reads these three in
-every database, under "Sign-in to the databases": logins that open with a
-known password (✗, and the offer to give them a random one), the minimum
-length of a new password, and the administrators who sign in with a
-password alone, by name. Why they matter even with nginx in front: a wrong
-password costs an attacker almost nothing. nginx lets one address try 30 a
-minute, and Odoo's own pause after 10 wrong ones is counted by each of its
-workers separately.
 - **Signup stays invitation-only:** *Settings → General Settings →
   Customer Account → "On invitation"*.
+
+The Security check (`bash manage.sh`, `v`, then `c`) reads the first three
+in every database, under "Sign-in to the databases": logins that open with
+a known password (✗, each named), the minimum length of a new password,
+and the administrators who sign in with a password alone, by name. It
+warns and changes nothing. Why they matter even with nginx in front: a
+wrong password costs an attacker almost nothing. nginx lets one address
+try 30 a minute, and Odoo's own pause after 10 wrong ones is counted by
+each of its workers separately.
 
 ## 5b. Docker on the host
 

@@ -197,12 +197,13 @@ EPHEM_TEST_IMAGE=borrs/ephem:1.0.6 bash scripts/test-signin.sh   # a given app i
 It makes a real Odoo database the way one is made by hand (`admin` keeps
 the password `admin`), adds users with and without a weak password, and
 expects the restore and the Security check to find exactly the weak ones,
-Odoo itself to agree, a random password to close each of them, and the
-lines about the minimum password length and the second factor to follow
-the settings.
+Odoo itself to agree, both screens to ask nothing and to leave every
+stored password as it is, and the lines about the minimum password length
+and the second factor to follow the settings.
 
 On the rig, what to try by hand: make a database with the `odoo` command,
 sign in from the attacker with `admin` and `admin` (it works), take a
-snapshot, delete the database and restore it from the menu; at the new
-question press Enter; `admin` and `admin` is refused from the attacker and
-the password shown on the screen opens.
+snapshot, delete the database and restore it from the menu: the restore
+names `admin` and says where to change its password. Change it in Odoo,
+run the Security check: the ✗ is gone, and `admin` with `admin` is refused
+from the attacker.

@@ -1599,7 +1599,7 @@ list_dbs() {
 # password everybody knows (a database made by hand, or restored from a
 # developer's machine, still has admin with the password admin), no rule for
 # new passwords, administrators who sign in with a password alone. Asked of
-# the database itself. Nothing here changes anything but db_new_passwords.
+# the database itself. Nothing here changes anything.
 WEAK_LOGIN_MAX=60      # users tried in one database, administrators first
 
 # One answer of one database, as text (empty when it could not be asked).
@@ -1657,7 +1657,7 @@ db_weak_logins() {  # db_weak_logins DB
 # For the Security check and for a restore, the lines about one database:
 # "TAG<TAB>text". TAG is ok, warn, bad or note; "more" is a second line of
 # the one above; "open<TAB>login<TAB>password<TAB>t|f" is one login found
-# open, for the caller to list and to offer to close.
+# open, for the caller to list.
 db_signin_logins() {  # db_signin_logins DB
     local db="$1" out tested=0 total=0 unread=0 n rest=""
     if ! out="$(db_weak_logins "$db")" || [ -z "$out" ]; then
@@ -1752,42 +1752,6 @@ db_signin_rules() {  # db_signin_rules DB
         printf 'more\tTo ask it of everybody at once: HARDENING.md, section 5\n'
     fi
     return 0
-}
-
-# A random password for each of these logins, set through the Odoo shell:
-# the statements go in on stdin, never on a command line, and the logins as
-# hex so that none of them can be read as code. Prints "login<TAB>password"
-# for each login that got one. Whoever is signed in with one of them is
-# signed out (Odoo ties a session to the password it was opened with).
-db_new_passwords() {  # db_new_passwords DB LOGIN...
-    local db="$1" svc="${ODOO_SVC:-odoo}" login pw said i
-    local -a logins=() pws=() hexes=()
-    shift
-    for login in "$@"; do
-        pw="$(openssl rand -hex 12 2>/dev/null || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-        [ "${#pw}" -ge 24 ] || return 1
-        logins+=("$login"); pws+=("$pw")
-        hexes+=("$(printf '%s' "$login" | od -An -v -tx1 | tr -d ' \n')")
-    done
-    [ "${#logins[@]}" -gt 0 ] || return 0
-    said="$({
-        echo "given = []"
-        echo "def give(h, p):"
-        echo "    u = env['res.users'].with_context(active_test=False).search([('login', '=', bytes.fromhex(h).decode())])"
-        echo "    if len(u) == 1:"
-        echo "        u.password = p"
-        echo "        given.append(h)"
-        echo ""
-        for i in "${!logins[@]}"; do echo "give('${hexes[$i]}', '${pws[$i]}')"; done
-        echo "env.cr.commit()"
-        echo "print('ephem-given ' + ' '.join(given))"
-    } | compose run --rm -T --no-deps "$svc" odoo shell -d "$db" --no-http 2>/dev/null | tr -d '\r' | grep '^ephem-given' | tail -n1)"
-    [ -n "$said" ] || return 1
-    for i in "${!logins[@]}"; do
-        case " ${said#ephem-given} " in
-            *" ${hexes[$i]} "*) printf '%s\t%s\n' "${logins[$i]}" "${pws[$i]}" ;;
-        esac
-    done
 }
 
 # The ERROR lines of a restore log that are real. Two kinds are not:
