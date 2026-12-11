@@ -69,7 +69,11 @@ echo ""
 REMOVE=()
 for d in "${WANTED[@]}"; do
     if ! printf '%s\n' "${CURRENT[@]}" | grep -qx "$d"; then
-        echo -e "${YELLOW}!${NC} $d is not served here — skipping"
+        if forward_url_of "$d" >/dev/null; then
+            echo -e "${YELLOW}!${NC} $d is a site of another server, forwarded here: bash scripts/forward-site.sh remove $d — skipping"
+        else
+            echo -e "${YELLOW}!${NC} $d is not served here — skipping"
+        fi
         continue
     fi
     printf '%s\n' "${REMOVE[@]:-}" | grep -qx "$d" && continue

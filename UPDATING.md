@@ -1,3 +1,28 @@
+# Updating an Existing Server (December 2026: your own proxy on this server, sites of other servers)
+
+A change of the deploy scripts only: no image, no data, no module update.
+A server that pulls and does nothing else runs exactly as before.
+
+What it delivers:
+
+1. **A reverse proxy you run yourself, on this same server.** Setup choice 2
+   is now "Reverse proxy you run yourself" and asks where it runs: **a)** on
+   this server, installed outside Docker (an nginx that already serves other
+   sites on 80/443), or **b)** on another machine, which is the choice 2 of
+   before, unchanged. With a), Odoo is published on `127.0.0.1:8069` and
+   `:8072` only, setup asks for the domain and nothing else, and the config
+   file it writes points at 127.0.0.1. A server on b) keeps b) when Enter is
+   pressed. To move to a): `bash setup.sh`, 1, 2, then a. Its proxy firewall,
+   if there was one, is taken out: loopback needs none.
+2. **Sites of other servers, through ePHEM's nginx** (servers on choice 1).
+   A domain of another application on the network (OpenHIM, a log viewer)
+   gets its own certificate and is passed on to that machine:
+   `bash manage.sh`, Web access (`w`), then `e`, or
+   `bash scripts/forward-site.sh add DOMAIN http://IPv4:PORT`. The list is
+   `NGINX_FORWARDS` in `.env`. A server that had such sites in a hand edited
+   `nginx/active.conf` lost them at every re-render; add them here once
+   instead (README, Adding Domains, Sites of other servers).
+
 # Updating an Existing Server (December 2026: P-384 before the 256-bit curves)
 
 A change of the deploy scripts only: no image, no data, no module update.

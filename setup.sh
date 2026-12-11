@@ -859,6 +859,7 @@ SERVER_ACCESS=""
 DIRECT_PORT=""
 DIRECT_BIND_HOST=""          # direct: the address Odoo is published on, empty = every one
 PROXY_SEEN=""                # proxy: the one machine connected to Odoo now, proposed as PROXY_FROM
+PROXY_LOCAL=""               # proxy: a = the proxy runs on this server (Odoo on 127.0.0.1), b = another machine
 CERT_ASKED=false             # nginx, no certificate yet: the HTTPS question was asked
 CERT_DOMAIN=""               # its answers, saved as DOMAIN and SSL_EMAIL in .env
 CERT_EMAIL=""
@@ -962,12 +963,14 @@ if [ "$MODE" = "server" ]; then
         proxy)  NOW_PROXY="  ${CYAN}← this server now${NC}" ;;
         direct) NOW_DIRECT="  ${CYAN}← this server now${NC}" ;;
     esac
-    echo -e "  ${BOLD}1)${NC} Reverse proxy (nginx) on this server  — production: your domain and HTTPS (Let's Encrypt, or your own certificate), on ports 80/443$NOW_NGINX"
-    echo -e "  ${BOLD}2)${NC} Reverse proxy on another machine (nginx, Apache, etc.)  — production: that machine holds the domain and HTTPS, this server runs Odoo only$NOW_PROXY"
-    echo "     Setup gives you a ready config file for nginx or Apache: you copy it to that machine."
-    echo "     Using another proxy? Use that file as an example."
-    echo -e "  ${BOLD}3)${NC} No reverse proxy, Odoo on a port  — training or temporary: http://SERVER_IP:PORT (8069 by default), no domain, no HTTPS$NOW_DIRECT"
-    echo "     Not recommended for real production. Not for a server behind another machine's proxy either: that is 2."
+    echo -e "  ${BOLD}1)${NC} Reverse proxy (nginx) run by setup on this server: production, your domain and HTTPS"
+    echo -e "     (Let's Encrypt, or your own certificate), on ports 80/443$NOW_NGINX"
+    echo -e "  ${BOLD}2)${NC} Reverse proxy you run yourself (nginx, Apache, etc.): production, your proxy holds the"
+    echo -e "     domain and HTTPS, setup runs Odoo only. On this server or on another machine$NOW_PROXY"
+    echo "     Setup gives you a ready config file for nginx or Apache. Using another proxy? Use that file as an example."
+    echo -e "  ${BOLD}3)${NC} No reverse proxy, Odoo on a port: training or temporary, http://SERVER_IP:PORT"
+    echo -e "     (8069 by default), no domain, no HTTPS$NOW_DIRECT"
+    echo "     Not recommended for real production. Not for a server behind a proxy either: that is 2."
     echo ""
     case "$(server_access)" in
         direct) DEFAULT_ACCESS=3 ;;
@@ -1059,6 +1062,39 @@ if [ "$MODE" = "server" ]; then
         #   PROXY_DOMAIN     the domain the proxy serves, for the config it
         #                    needs (nginx/proxy/PROXY_DOMAIN.conf for nginx,
         #                    PROXY_DOMAIN.apache.conf for Apache).
+        #
+        # Or the proxy runs on this server itself, installed outside Docker
+        # (an nginx or Apache that already serves other sites here): Odoo is
+        # then published on 127.0.0.1, which no other machine reaches, so
+        # there is no PROXY_FROM and no firewall to ask about.
+        PROXY_BIND_HOST=$(env_get PROXY_BIND_HOST)
+        PROXY_LOCAL=a
+        case "$(env_get SERVER_ACCESS):$PROXY_BIND_HOST" in
+            proxy:127.*|*:) PROXY_LOCAL=a ;;
+            proxy:*)        PROXY_LOCAL=b ;;
+        esac
+        echo ""
+        echo "  Where does your proxy run?"
+        echo -e "  ${BOLD}a)${NC} On this server, installed outside ePHEM's Docker setup (your own nginx on 80/443)"
+        echo -e "  ${BOLD}b)${NC} On another machine (a ministry's edge proxy, for example)"
+        echo ""
+        while :; do
+            read -p "Choose [a/b] (Enter keeps $PROXY_LOCAL): " ANSWER
+            case "${ANSWER:-$PROXY_LOCAL}" in
+                a|A) PROXY_LOCAL=a; break ;;
+                b|B) PROXY_LOCAL=b; break ;;
+                *)   echo -e "${RED}✗${NC} a or b." ;;
+            esac
+        done
+    fi
+    if [ "$SERVER_ACCESS" = proxy ] && [ "$PROXY_LOCAL" = a ]; then
+        echo ""
+        echo "  Your proxy on this server keeps the domain and the certificate and passes"
+        echo "  requests to Odoo on 127.0.0.1, ports 8069 (web) and 8072 (live updates)."
+        echo "  No other machine can reach those, so no firewall is needed."
+        PROXY_BIND_HOST=127.0.0.1
+        PROXY_FROM=""
+    elif [ "$SERVER_ACCESS" = proxy ]; then
         echo ""
         echo "  The other machine's reverse proxy keeps the domain and the certificate"
         echo "  and passes requests to Odoo here. Odoo then runs with workers and trusts"
@@ -1068,8 +1104,7 @@ if [ "$MODE" = "server" ]; then
         if command -v ip >/dev/null 2>&1; then
             mapfile -t LOCAL_IPS < <(ip -o -4 addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}')
         fi
-        PROXY_BIND_HOST=$(env_get PROXY_BIND_HOST)
-        [ -n "$PROXY_BIND_HOST" ] || PROXY_BIND_HOST=$(get_server_ip)
+        case "$PROXY_BIND_HOST" in ''|127.*) PROXY_BIND_HOST=$(get_server_ip) ;; esac
         while :; do
             read -p "Address of THIS server the proxy connects to [Enter keeps $PROXY_BIND_HOST]: " ANSWER
             ANSWER="${ANSWER:-$PROXY_BIND_HOST}"
@@ -1128,6 +1163,8 @@ if [ "$MODE" = "server" ]; then
             PROXY_FROM="$ANSWER"
             break
         done
+    fi
+    if [ "$SERVER_ACCESS" = proxy ]; then
         PROXY_DOMAIN=$(env_get PROXY_DOMAIN)
         while :; do
             read -p "Domain the proxy serves (e.g. ephem.health.gov.xx)${PROXY_DOMAIN:+ [Enter keeps $PROXY_DOMAIN]}: " ANSWER
@@ -1150,7 +1187,23 @@ if [ "$MODE" = "server" ]; then
                 fi
             done
         fi
-        if [ -n "$PROXY_FROM" ]; then
+        # The proxy here holds 80 and 443. Before it is installed, or while
+        # this stack's own nginx still holds them (switching from 1), the
+        # site cannot open yet: said now, not discovered later.
+        if [ "$PROXY_LOCAL" = a ] && command -v ss >/dev/null 2>&1; then
+            LISTENING=" $(ss -ltnH 2>/dev/null | awk '{print $4}' | tr '\n' ' ' || true)"
+            OURS="$(docker ps -q --filter name='^ephem-nginx$' 2>/dev/null)"
+            if [ -n "$OURS" ]; then
+                echo -e "${CYAN}→${NC} ePHEM's own nginx holds ports 80/443 now. It is stopped below, then your proxy can take them."
+            elif [[ "$LISTENING" =~ [:.]443\  ]]; then
+                echo -e "${GREEN}✓${NC} Something already listens on port 443 here (your proxy, see: sudo ss -ltnp)."
+            else
+                echo -e "${YELLOW}!${NC} Nothing listens on port 443 yet: install your proxy (sudo apt install nginx), then use the config file below."
+            fi
+        fi
+        if [ "$PROXY_LOCAL" = a ]; then
+            echo -e "${GREEN}✓${NC} Odoo will answer 127.0.0.1:8069 and :8072, for this server only; your proxy serves https://$PROXY_DOMAIN"
+        elif [ -n "$PROXY_FROM" ]; then
             echo -e "${GREEN}✓${NC} Odoo will answer $PROXY_BIND_HOST:8069 and :8072, for $PROXY_FROM only; the proxy serves https://$PROXY_DOMAIN"
         else
             echo -e "${YELLOW}!${NC} Odoo will answer $PROXY_BIND_HOST:8069 and :8072 for any machine that reaches it, until PROXY_FROM is set; the proxy serves https://$PROXY_DOMAIN"
@@ -2156,7 +2209,7 @@ if [ -f ".env" ]; then
         if [ "$SERVER_ACCESS" = direct ]; then
             echo -e "${GREEN}✓${NC} No domain needed — Odoo on http://$SERVER_IP:$DIRECT_PORT"
         elif [ "$SERVER_ACCESS" = proxy ]; then
-            echo -e "${GREEN}✓${NC} Domain on the proxy machine: $PROXY_DOMAIN (DOMAIN in .env is for nginx on this server)"
+            echo -e "${GREEN}✓${NC} Domain on your proxy: $PROXY_DOMAIN (DOMAIN in .env is for ePHEM's own nginx)"
         elif [ "$MODE" = "server" ]; then
             echo -e "${YELLOW}!${NC} No domain: plain HTTP on http://$SERVER_IP  (run setup again once the server has a domain name)"
         else
@@ -2764,8 +2817,13 @@ elif [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = proxy ]; then
             [[ "${GO_ON:-N}" =~ ^[Yy]$ ]] || { echo "  Stopped. Fix the cause above and run setup again."; exit 1; }
         fi
     elif [ -f /etc/systemd/system/ephem-proxy-ports.service ]; then
-        # Emptied: rules for the old address would keep a new proxy out.
-        echo "PROXY_FROM is empty: removing the proxy firewall (asks for sudo)…"
+        # Emptied, or the proxy moved onto this server: rules for the old
+        # address would keep a new proxy out, and loopback needs none.
+        if [ "$PROXY_LOCAL" = a ]; then
+            echo "Odoo is on 127.0.0.1 now: removing the proxy firewall, no longer needed (asks for sudo)…"
+        else
+            echo "PROXY_FROM is empty: removing the proxy firewall (asks for sudo)…"
+        fi
         bash scripts/proxy-firewall.sh remove || echo -e "${YELLOW}!${NC} Remove it later: bash scripts/proxy-firewall.sh remove"
     fi
 fi
@@ -2999,10 +3057,10 @@ if [ "$MODE" = "server" ] && [ "$SERVER_ACCESS" = proxy ]; then
     if nginx_lib render_proxy_conf; then
         PROXY_CONF_FILE="$(nginx_lib proxy_conf_path "$PROXY_DOMAIN")"
         PROXY_CONF_FILE_APACHE="$(nginx_lib proxy_conf_path_apache "$PROXY_DOMAIN")"
-        echo -e "${GREEN}✓${NC} Config file for the other machine, if it runs nginx:  $PROXY_CONF_FILE"
-        echo -e "${GREEN}✓${NC} Config file for the other machine, if it runs Apache: $PROXY_CONF_FILE_APACHE"
+        echo -e "${GREEN}✓${NC} Config file for your proxy, if it is nginx:  $PROXY_CONF_FILE"
+        echo -e "${GREEN}✓${NC} Config file for your proxy, if it is Apache: $PROXY_CONF_FILE_APACHE"
     else
-        echo -e "${YELLOW}!${NC} The config for the proxy machine was not written (see above)."
+        echo -e "${YELLOW}!${NC} The config for your proxy was not written (see above)."
     fi
 fi
 
@@ -3274,6 +3332,24 @@ else
         echo "  Plain HTTP: keep it on a closed network or VPN."
         echo ""
         echo "  Domains and HTTPS later:  bash setup.sh → 1) Server deploy → 1) Reverse proxy (nginx) on this server"
+    elif [ "$SERVER_ACCESS" = proxy ] && [ "$PROXY_LOCAL" = a ]; then
+        echo "Your site will be at:"
+        echo "  https://$PROXY_DOMAIN"
+        echo "It is served by your own reverse proxy on this server, in front of Odoo on 127.0.0.1."
+        echo ""
+        echo "  What to do now, on this server:"
+        echo "  1. The certificate first: your proxy cannot load the site without it."
+        echo "       nginx with certbot:  sudo certbot certonly --nginx -d $PROXY_DOMAIN"
+        echo "       Apache with certbot: sudo certbot certonly --apache -d $PROXY_DOMAIN"
+        echo "     Your own certificate files work too: change the two certificate lines of the file."
+        echo "  2. Take the file for your proxy and follow the steps at the top of it:"
+        echo "       nginx:   ${PROXY_CONF_FILE:-nginx/proxy/$PROXY_DOMAIN.conf (not written, see above)}"
+        echo "       Apache:  ${PROXY_CONF_FILE_APACHE:-nginx/proxy/$PROXY_DOMAIN.apache.conf (not written, see above)}"
+        echo "     It points at 127.0.0.1 port 8069 (the site) and 8072 (chat and live updates)."
+        echo ""
+        echo "  If you change the upload limit or the RPC settings later in bash manage.sh,"
+        echo "  the two files are written again. Copy the file into place again and reload."
+        echo "  To change the domain, or to move the proxy to another machine, run this setup again."
     elif [ "$SERVER_ACCESS" = proxy ]; then
         echo "Your site will be at:"
         echo "  https://$PROXY_DOMAIN"

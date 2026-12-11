@@ -52,6 +52,7 @@ The script asks what you're setting up and walks you through the rest. The rest 
   - [Git Workflow](#git-workflow)
 - [ePHEM Custom Modules](#ephem-custom-modules)
 - [Adding Domains](#adding-domains)
+  - [Sites of other servers](#sites-of-other-servers)
 - [Duplicating Databases](#duplicating-databases)
 - [Updating ePHEM](#updating-ephem)
 - [Backups](#backups)
@@ -201,8 +202,8 @@ After choosing **1**, setup asks how people will reach ePHEM:
 
 | Choice | Address | What runs |
 |---|---|---|
-| **1) Reverse proxy (nginx) on this server** | `https://your.domain` or `http://SERVER_IP` | Production. nginx in front of Odoo, on ports 80/443: domains, HTTPS (a Let's Encrypt certificate, or [your own](#a-certificate-of-your-own)), RPC blocking |
-| **2) Reverse proxy on another machine (nginx, Apache, etc.)** | `https://your.domain`, served by that machine | Production. Odoo only, with workers; the other machine's proxy holds the domain and HTTPS. Setup gives you a ready config file for nginx or Apache to copy to that machine; for another proxy, use it as an example |
+| **1) Reverse proxy (nginx) run by setup on this server** | `https://your.domain` or `http://SERVER_IP` | Production. nginx in front of Odoo, on ports 80/443: domains, HTTPS (a Let's Encrypt certificate, or [your own](#a-certificate-of-your-own)), RPC blocking. It can also be the way in to [sites of other servers](#sites-of-other-servers) |
+| **2) Reverse proxy you run yourself (nginx, Apache, etc.)** | `https://your.domain`, served by your proxy | Production. Odoo only, with workers; your proxy holds the domain and HTTPS, either **a)** on this server, installed outside Docker, or **b)** on another machine. Setup gives you a ready config file for nginx or Apache; for another proxy, use it as an example |
 | **3) No reverse proxy, Odoo on a port** | `http://SERVER_IP:8069`, or the port you choose | Training or temporary. Odoo only: no nginx, no domain, no HTTPS. Not recommended for real production |
 
 > The numbers changed in December 2026: direct access was 1, nginx 2 and the
@@ -230,9 +231,28 @@ address. Odoo then also answers `/xmlrpc` and `/jsonrpc` (nginx blocks
 them), and runs in threaded mode (`workers = 0`) so the live updates work on
 that port. The domain and SSL items in `bash manage.sh` need nginx and say so.
 
-**Reverse proxy on another machine** (`proxy`) is for a ministry that runs
-its own edge proxy with the domain and the certificate, and passes requests
-to this server. Setup asks three things, saved in `.env`:
+**Reverse proxy you run yourself** (`proxy`) first asks where it runs:
+
+```
+  Where does your proxy run?
+  a) On this server, installed outside ePHEM's Docker setup (your own nginx on 80/443)
+  b) On another machine (a ministry's edge proxy, for example)
+```
+
+**a) On this server** is for a server whose nginx (or Apache) is already
+installed and serves other sites on 80/443. Odoo is published on
+`127.0.0.1:8069` and `127.0.0.1:8072` only (`PROXY_BIND_HOST=127.0.0.1` in
+`.env`), which no other machine reaches, so setup asks only for the domain:
+no proxy address, no firewall. It writes the same config file as for another
+machine, pointing at 127.0.0.1. Get the certificate first (for example
+`sudo certbot certonly --nginx -d your.domain`), then follow the steps at the
+top of the file. On a Docker older than version 28, a machine on the same
+network can still reach a port published on 127.0.0.1: the Security check
+says so; update Docker.
+
+**b) On another machine** is for a ministry that runs its own edge proxy
+with the domain and the certificate, and passes requests to this server.
+Setup asks three things, saved in `.env`:
 
 | Key | What |
 |---|---|
@@ -1204,6 +1224,38 @@ It issues the new certificates first, switches nginx over, and only then
 retires the old shared certificate — nothing goes offline. `bash manage.sh`,
 Web access (`w`), then `s` marks a shared certificate in yellow, so you can
 see whether you still have one.
+
+### Sites of other servers
+
+With nginx run by setup (choice 1), this server holds the public address and
+ports 80/443. Another application on the network (OpenHIM, a log viewer, a
+dashboard) can be reached through the same nginx: a domain of its own, a
+Let's Encrypt certificate of its own (or [your own](#a-certificate-of-your-own)
+that covers it), and every request passed on to that machine.
+
+```bash
+bash manage.sh      # w (Web access), then e (Sites of other servers)
+# or:
+bash scripts/forward-site.sh add openhim.example.org http://10.0.0.19:9000
+bash scripts/forward-site.sh add openhimlogs.example.org http://10.0.0.19:4000
+bash scripts/forward-site.sh list
+bash scripts/forward-site.sh remove openhimlogs.example.org
+```
+
+The domain must point at this server's public address, like any other.
+Websockets, `Authorization` headers and the other application's own login
+prompts and error pages pass unchanged. There is no rate limit on these
+sites (they are often APIs that other systems call many times a second), and
+of ePHEM's security headers only HSTS is added: the others are that
+application's to send. Port 80 sends each to HTTPS.
+
+The list is kept in `.env` as `NGINX_FORWARDS`, so adding or removing an
+ePHEM domain or changing any nginx setting writes these sites again. The
+address must be an IPv4 one: nginx looks a name up once, when it starts, and
+a name that does not resolve then would keep nginx down, and ePHEM with it.
+For a service on this server itself, give its LAN address, not 127.0.0.1
+(that is nginx's own container). These sites need ePHEM to have an HTTPS
+domain: without one they are off and come back with it.
 
 ---
 

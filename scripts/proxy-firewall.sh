@@ -208,6 +208,11 @@ cmd_apply() {
         echo -e "${RED}✗${NC} PROXY_BIND_HOST in .env is '${bind}': the IPv4 address Odoo is published on is needed (bash setup.sh asks for it)."
         exit 1
     fi
+    if proxy_is_local; then
+        # The proxy runs on this server: no other machine reaches loopback.
+        echo -e "${GREEN}✓${NC} Odoo is published on $bind, which no other machine reaches: no firewall needed."
+        exit 0
+    fi
     from="$(proxy_from_list)" || exit 1
     if [ -z "$from" ]; then
         # An empty list would shut the proxy out as well: the site goes down.
@@ -269,6 +274,10 @@ rules_value() { sed -n "s/^$1='\(.*\)'\$/\1/p" "$RULES" 2>/dev/null | head -1; }
 cmd_check() {
     local bind from have_bind have_from
     bind="$(env_get PROXY_BIND_HOST)"; from="$(proxy_from_list 2>/dev/null || true)"
+    if proxy_is_local; then
+        echo -e "  ${GREEN}✓${NC} Odoo's ports are on $bind only, for your proxy on this server: no other machine reaches them"
+        return 0
+    fi
     if [ -z "$from" ]; then
         echo -e "  ${YELLOW}!${NC} proxy machine not set (PROXY_FROM in .env): Odoo's ports on ${bind:-PROXY_BIND_HOST} answer every machine that reaches them."
         echo "     Find it: bash scripts/proxy-firewall.sh detect; set PROXY_FROM, then: bash scripts/proxy-firewall.sh apply"

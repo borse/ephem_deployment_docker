@@ -564,6 +564,48 @@ else
     bad "could not start the nginx container for the proxy checks"
 fi
 
+echo; echo "Forwarded sites of other servers (NGINX_FORWARDS)"
+for u in http://10.0.0.19:9000 https://169.10.10.19:4000 http://10.0.0.19; do
+    valid_forward_url "$u" && ok "accepts $u" || bad "rejects $u"
+done
+for u in http://openhim.local:9000 http://10.0.0.19:9000/api ftp://10.0.0.19:21 http://10.0.0.19:0 http://10.0.0.19:70000 "http://10.0.0.19:9000;" 10.0.0.19:9000 ""; do
+    valid_forward_url "$u" && bad "accepts '$u'" || ok "rejects '$u'"
+done
+mkdir -p "$T/le/live/f.example.org"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=f.example.org" \
+    -keyout "$T/le/live/f.example.org/privkey.pem" -out "$T/le/live/f.example.org/fullchain.pem" >/dev/null 2>&1
+chmod -R a+rX "$T/le"
+certs_refresh() { EPHEM_CERTS_TABLE=$'a.example.org\ta.example.org\tx\nb.example.org\tb.example.org\tx\nf.example.org\tf.example.org\tx'; }
+certs_refresh
+printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\nNGINX_FORWARDS=f.example.org=http://10.0.0.19:9000\n' > "$T/.env"
+f="$T/out/forwards.conf"
+if render_active_conf a.example.org b.example.org >/dev/null; then
+    cp "$NGINX_ACTIVE" "$f"
+    out="$(nginx_t "$f")" && ok "with a forwarded site: nginx -t" || { bad "with a forwarded site: nginx -t"; printf '%s\n' "$out" | sed 's/^/      /'; }
+    [ "$(active_domains | xargs)" = "a.example.org b.example.org" ] && ok "active_domains leaves the forwarded site out" || bad "active_domains: $(active_domains | xargs)"
+    [ "$(forwards_live | xargs)" = "f.example.org" ] && ok "forwards_live reads it back" || bad "forwards_live: $(forwards_live | xargs)"
+    grep -q 'proxy_pass http://10.0.0.19:9000;' "$f" && ok "passed on to the other machine" || bad "no proxy_pass to 10.0.0.19:9000"
+    grep -q 'ssl_certificate     /etc/letsencrypt/live/f.example.org/fullchain.pem;' "$f" && ok "with its own certificate" || bad "its certificate line is missing"
+    grep -Eq '^    server_name a.example.org b.example.org f.example.org;' "$f" && ok "port 80 redirects it to HTTPS (and keeps the ACME path)" || bad "the HTTP block does not list it"
+    [ "$(grep -c 'server_name f.example.org;' "$f")" -eq 1 ] && ok "one server block for it" || bad "server blocks for it: $(grep -c 'server_name f.example.org;' "$f")"
+    awk '/server_name f.example.org;/,/^}/' "$f" | grep -q 'odoo-backend' && bad "the forwarded block reaches Odoo" || ok "the forwarded block never reaches Odoo"
+else
+    bad "render_active_conf with a forwarded site failed"
+fi
+# Passed as a domain of ePHEM as well (an older active.conf): one block only.
+render_active_conf a.example.org f.example.org >/dev/null && [ "$(grep -c 'server_name f.example.org;' "$NGINX_ACTIVE")" -eq 1 ] \
+    && ok "a forwarded site named as an ePHEM domain is still written once, as forwarded" || bad "a forwarded site named as an ePHEM domain: written twice or failed"
+render_active_conf a.example.org b.example.org >/dev/null
+before="$(md5sum < "$NGINX_ACTIVE")"
+for bad_fw in "f.example.org=http://openhim.local:9000" "f.example.org" "f.example.org=http://10.0.0.19:9000 f.example.org=http://10.0.0.20:9000" "g.example.org=http://10.0.0.19:9000"; do
+    printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\nNGINX_FORWARDS=%s\n' "$bad_fw" > "$T/.env"
+    render_active_conf a.example.org b.example.org >/dev/null 2>&1 && bad "NGINX_FORWARDS='$bad_fw': rendered anyway" \
+        || { [ "$(md5sum < "$NGINX_ACTIVE")" = "$before" ] && ok "NGINX_FORWARDS='$bad_fw': refused, config untouched" || bad "NGINX_FORWARDS='$bad_fw': refused but the config changed"; }
+done
+printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\nNGINX_FORWARDS=\n' > "$T/.env"
+render_active_conf a.example.org b.example.org >/dev/null && ! grep -q 'Forwarded sites' "$NGINX_ACTIVE" \
+    && ok "empty NGINX_FORWARDS: no forwarded section" || bad "empty NGINX_FORWARDS: a forwarded section was written"
+
 echo; echo "Template itself"
 out="$(nginx_t "$REPO/nginx/default.conf")" && ok "nginx/default.conf: nginx -t" || { bad "nginx/default.conf: nginx -t"; printf '%s\n' "$out" | sed 's/^/      /'; }
 

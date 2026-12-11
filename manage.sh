@@ -2073,6 +2073,42 @@ v2_own_cert() {
     esac
 }
 
+# Sites of other servers through this nginx (scripts/forward-site.sh): what
+# is there, then add one (or point it elsewhere) or take one out.
+v2_forwards() {
+    local C domain url
+    echo -e "${CYAN}${BOLD}Sites of other servers${NC}"
+    echo ""
+    echo "  This server holds the public address. Another application on your network"
+    echo "  (OpenHIM, a log viewer...) can be reached through it too: a domain of its own,"
+    echo "  its own certificate, every request passed on to that machine."
+    echo ""
+    bash scripts/forward-site.sh list | sed 's/^/  /'
+    echo ""
+    echo "  a) Add one, or point one at another address"
+    echo "  r) Remove one"
+    echo ""
+    read -r -p "  Choice, empty to go back: " C || { CHOICE=b; return 0; }
+    case "$C" in
+        a|A)
+            echo ""
+            echo "  The domain, already pointing at this server's public address in DNS."
+            read -r -p "  Domain (e.g. openhim.example.org, empty to cancel): " domain || return 0
+            [ -n "$domain" ] || { echo "  Cancelled."; return 0; }
+            echo ""
+            echo "  Where it goes: http:// or https://, the other machine's IPv4 address and port."
+            echo "  A service on this server itself: its LAN address, not 127.0.0.1."
+            read -r -p "  Address (e.g. http://10.0.0.19:9000, empty to cancel): " url || return 0
+            [ -n "$url" ] || { echo "  Cancelled."; return 0; }
+            bash scripts/forward-site.sh add "$domain" "$url" ;;
+        r|R)
+            read -r -p "  Domain to stop forwarding, as listed above (empty to cancel): " domain || return 0
+            [ -n "$domain" ] || { echo "  Cancelled."; return 0; }
+            bash scripts/forward-site.sh remove "$domain" ;;
+        *)  CHOICE=b ;;
+    esac
+}
+
 v2_web() {
     local access ssl
     while true; do
@@ -2082,8 +2118,8 @@ v2_web() {
         case "$access" in
             direct) echo "  Odoo is reached directly on port $(direct_port), no nginx. Domains, certificates,"
                     echo "  the upload limit and RPC need nginx: bash setup.sh switches." ;;
-            proxy)  echo "  Behind the nginx on $(env_get PROXY_FROM): domains and certificates live there."
-                    echo "  The upload limit and RPC rewrite the config file for that machine." ;;
+            proxy)  echo "  Behind $(proxy_where): domains and certificates live there."
+                    echo "  The upload limit and RPC rewrite the config file for that proxy." ;;
             *)      if ssl_is_configured; then ssl=1; fi
                     v2_web_certs
                     v2_head "Domains and certificates"
@@ -2093,6 +2129,7 @@ v2_web() {
                         v2_opt c "Split a shared certificate into one per domain"
                         v2_opt s "HTTPS details: certificates, renewal, how to redo it"
                         v2_opt o "Your own certificate, where Let's Encrypt cannot be used: put in, renew, remove"
+                        v2_opt e "Sites of other servers: forward a domain to another machine ($(forward_domains | wc -w) now)"
                     else
                         v2_opt s "Set up HTTPS (Let's Encrypt)"
                         v2_opt o "Set up HTTPS with your own certificate, where Let's Encrypt cannot be used"
@@ -2115,6 +2152,7 @@ v2_web() {
             c:nginx|C:nginx)     if [ "$ssl" = 1 ]; then v2_do bash scripts/split-certs.sh; else v2_bad; fi ;;
             s:nginx|S:nginx)     v2_do menu_ssl ;;
             o:nginx|O:nginx)     v2_do v2_own_cert ;;
+            e:nginx|E:nginx)     if [ "$ssl" = 1 ]; then v2_do v2_forwards; else v2_bad; fi ;;
             u:nginx|U:nginx|u:proxy|U:proxy) v2_do menu_upload_limit ;;
             p:nginx|P:nginx|p:proxy|P:proxy) v2_do menu_rpc ;;
             f:*|F:*)             v2_do menu_dbfilter ;;
@@ -2237,7 +2275,7 @@ v2_status_body() {
         access=$(server_access)
         case "$access" in
             direct) v2_t_add "Access" "direct on port $(direct_port), no nginx, no HTTPS here" ;;
-            proxy)  v2_t_add "Access" "behind the nginx on $(env_get PROXY_FROM), https://$(env_get PROXY_DOMAIN)" ;;
+            proxy)  v2_t_add "Access" "behind $(proxy_where), https://$(env_get PROXY_DOMAIN)" ;;
             *)      v2_t_add "Access" "nginx on this server" ;;
         esac
         v2_t_add "App image" "borrs/ephem:$(env_get EPHEM_IMAGE_TAG | grep . || echo 'latest (not pinned)'), $(running_image_text)"
@@ -2367,7 +2405,7 @@ v2_home_title() {
         server)
             v2_title "ePHEM production menu" "$(v2_state_colored "$(v2_state "$ODOO_CTN")"), image $(env_get EPHEM_IMAGE_TAG | grep . || echo latest), $(v2_fetched_text)"
             [ "$(server_access)" = direct ] && { echo "  Odoo on port $(direct_port), no nginx."; echo ""; }
-            [ "$(server_access)" = proxy ]  && { echo "  Behind the nginx on $(env_get PROXY_FROM)."; echo ""; }
+            [ "$(server_access)" = proxy ]  && { echo "  Behind $(proxy_where)."; echo ""; }
             ;;
         *) v2_title "ePHEM developer menu" "$(ephem_mode_label), $ODOO_URL, $(v2_state_colored "$(v2_state "$ODOO_CTN")"), $(v2_fetched_text)" ;;
     esac

@@ -217,18 +217,43 @@ ephem_mode_save() {  # ephem_mode_save MODE
 #           and what every server installed before the choice existed runs)
 #   direct  Odoo itself on a port of the server (DIRECT_PORT, 8069 by
 #           default), plain HTTP, no nginx
-#   proxy   an nginx on ANOTHER machine holds the domain and HTTPS and
+#   proxy   a reverse proxy we do not run holds the domain and HTTPS and
 #           reaches Odoo on PROXY_BIND_HOST, ports 8069 and 8072; no nginx
-#           here. Odoo runs workers with proxy_mode, scripts/proxy-firewall.sh
-#           lets only PROXY_FROM reach the two ports, and
+#           of ours. Odoo runs workers with proxy_mode, and
 #           nginx/proxy/PROXY_DOMAIN.conf is the config for that nginx
-#           (PROXY_DOMAIN.apache.conf when that machine runs Apache)
+#           (PROXY_DOMAIN.apache.conf for an Apache). Either on ANOTHER
+#           machine, where scripts/proxy-firewall.sh lets only PROXY_FROM
+#           reach the two ports, or installed on this same server outside
+#           Docker: PROXY_BIND_HOST is then 127.0.0.1 (proxy_is_local), which
+#           no other machine reaches, so there is no firewall and no PROXY_FROM
 server_access() {
     case "$(env_get SERVER_ACCESS)" in
         direct) echo direct ;;
         proxy)  echo proxy ;;
         *)      echo nginx ;;
     esac
+}
+
+# proxy only: the reverse proxy runs on this server itself (installed outside
+# Docker, setup.sh choice 2 then a). Odoo is then published on loopback.
+proxy_is_local() {
+    case "$(env_get PROXY_BIND_HOST)" in 127.*) return 0 ;; esac
+    return 1
+}
+
+# proxy only: where that proxy is, in a few words for the menus.
+proxy_where() {
+    local from
+    if proxy_is_local; then
+        echo "your own reverse proxy on this server"
+        return 0
+    fi
+    from="$(env_get PROXY_FROM)"
+    if [ -n "$from" ]; then
+        echo "the reverse proxy on $from"
+    else
+        echo "a reverse proxy on another machine"
+    fi
 }
 
 # direct only: the port of the SERVER Odoo is published on (DIRECT_PORT in
@@ -345,10 +370,11 @@ server_override_write() {  # server_override_write ACCESS DATABASE
                 echo "# through .env, never xmlrpc_port in odoo.conf." ;;
             proxy)
                 echo "#"
-                echo "# Behind a proxy: an nginx on another machine holds the domain and HTTPS and"
-                echo "# connects to Odoo on PROXY_BIND_HOST (.env): 8069 for the web, 8072 for the"
-                echo "# live updates (Odoo runs workers, which serve the websocket on that port"
-                echo "# only). Published on that one address, never on every interface, and"
+                echo "# Behind a proxy: a reverse proxy this stack does not run holds the domain"
+                echo "# and HTTPS and connects to Odoo on PROXY_BIND_HOST (.env): 8069 for the web,"
+                echo "# 8072 for the live updates (Odoo runs workers, which serve the websocket on"
+                echo "# that port only). Published on that one address, never on every interface."
+                echo "# 127.0.0.1 when the proxy runs on this server; for one on another machine,"
                 echo "# scripts/proxy-firewall.sh lets only PROXY_FROM reach the two ports. nginx"
                 echo "# and certbot are off." ;;
         esac

@@ -61,8 +61,8 @@ dc() {
 
 # Domains, certificates and the nginx config mean nothing on a server where
 # nginx does not run: Odoo reached directly on 8069 (SERVER_ACCESS=direct in
-# .env), or behind an nginx on another machine (SERVER_ACCESS=proxy), where
-# the domain and its certificate live. Starting nginx here would take ports
+# .env), or behind a reverse proxy we do not run (SERVER_ACCESS=proxy, on
+# another machine or on this server), where the domain and its certificate live. Starting nginx here would take ports
 # 80 and 443. A script that works on nginx calls this first and stops when it
 # fails.
 nginx_in_use() {
@@ -73,8 +73,11 @@ nginx_in_use() {
             echo "    bash setup.sh   → 1) Server deploy → 1) Reverse proxy (nginx) on this server"
             return 1 ;;
         proxy)
-            echo -e "\033[0;31m✗\033[0m This server sits behind an nginx on another machine (SERVER_ACCESS=proxy"
-            echo "  in .env): the domain and its certificate live there. The config that nginx"
+            case "$(_env_val PROXY_BIND_HOST)" in
+                127.*) echo -e "\033[0;31m✗\033[0m This server sits behind your own reverse proxy on this server (SERVER_ACCESS=proxy" ;;
+                *)     echo -e "\033[0;31m✗\033[0m This server sits behind a reverse proxy on another machine (SERVER_ACCESS=proxy" ;;
+            esac
+            echo "  in .env): the domain and its certificate live there. The config that proxy"
             echo "  needs is $(proxy_conf_path "$(_env_val PROXY_DOMAIN)")."
             return 1 ;;
     esac
@@ -567,10 +570,13 @@ nginx_shows() {  # nginx_shows DOMAIN
 
 # ── nginx config ──────────────────────────────
 
-# Every domain nginx currently answers for on 443 (order preserved).
+# Every domain of ePHEM nginx currently answers for on 443 (order preserved).
+# The forwarded sites of other servers, at the end of the file, are not
+# counted: forwards_live lists those.
 active_domains() {
     [ -f "$NGINX_ACTIVE" ] || return 0
     awk '
+        /^# ── Forwarded sites/       { exit }
         /^[[:space:]]*#/            { next }
         /listen[[:space:]]+443/     { in443 = 1 }
         /^}/                        { in443 = 0 }
@@ -986,6 +992,111 @@ $(_render_dbmgr_block)
 NGINXEOF
 }
 
+# ── Forwarded sites: domains of other servers ─
+# This nginx holds the server's public address, so it can also be the way in
+# to another application on the network (OpenHIM, a log viewer...): a domain
+# of its own, a certificate of its own, and every request passed on to that
+# machine. Kept in .env so that every re-render writes them again:
+#   NGINX_FORWARDS=openhim.example.org=http://10.0.0.19:9000 logs.example.org=http://10.0.0.19:4000
+# scripts/forward-site.sh adds and removes them (bash manage.sh, Web access).
+# The address is an IPv4 one on purpose: nginx resolves a name in proxy_pass
+# once, when it starts, and a name that does not resolve at that moment
+# would keep nginx down, ePHEM with it.
+
+valid_forward_url() {  # http(s)://IPv4[:port], nothing after it
+    local o='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    printf '%s' "$1" | grep -Eq "^https?://($o\.){3}$o(:[0-9]{1,5})?\$" || return 1
+    local port="${1##*:}"
+    case "$port" in //*) return 0 ;; esac   # no port given
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+
+# NGINX_FORWARDS as "DOMAIN URL" lines. An entry that does not read right
+# (a hand edit) is never left out without a word: it is named, and the
+# status is 1, so a renderer refuses instead of dropping a site.
+forwards_list() {
+    local e d u rc=0 seen=" "
+    for e in $(_env_val NGINX_FORWARDS); do
+        d="${e%%=*}"; u="${e#*=}"
+        if [ "$d" = "$e" ] || ! valid_domain "$d" || ! valid_forward_url "$u"; then
+            echo -e "  ${RED}✗${NC} NGINX_FORWARDS in .env: '$e' is not DOMAIN=http://IPv4:PORT" >&2
+            rc=1; continue
+        fi
+        case "$seen" in *" $d "*)
+            echo -e "  ${RED}✗${NC} NGINX_FORWARDS in .env: $d is listed twice" >&2
+            rc=1; continue ;;
+        esac
+        seen="$seen$d "
+        printf '%s %s\n' "$d" "$u"
+    done
+    return "$rc"
+}
+
+forward_domains() { forwards_list 2>/dev/null | awk '{ print $1 }'; }
+forward_url_of() {  # forward_url_of DOMAIN → its URL, or nothing and 1
+    local d u
+    while read -r d u; do [ "$d" = "$1" ] && { printf '%s' "$u"; return 0; }; done < <(forwards_list 2>/dev/null)
+    return 1
+}
+
+# The forwarded domains nginx/active.conf serves now (the section after the
+# marker render_active_conf writes).
+forwards_live() {
+    [ -f "$NGINX_ACTIVE" ] || return 0
+    awk '
+        /^# ── Forwarded sites/       { on = 1; next }
+        /^# ── HTTP → HTTPS/          { on = 0 }
+        /^[[:space:]]*#/            { next }
+        on && /server_name/ { sub(/.*server_name[[:space:]]*/, ""); sub(/;.*/, ""); print }' "$NGINX_ACTIVE"
+}
+
+_render_forward_block() {  # _render_forward_block DOMAIN CERT-FOLDER URL MAX_UPLOAD
+    local d="$1" lin="$2" url="$3" max="$4"
+    cat <<NGINXEOF
+
+# ── $d → $url ────────────────────────────────
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name $d;
+    server_tokens off;
+
+    ssl_certificate     /etc/letsencrypt/$lin/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/$lin/privkey.pem;
+
+    # HTTPS only, from now on, for this name. The other security headers are
+    # the other application's to send: ePHEM's would break pages it does not
+    # know (frames, scripts from elsewhere).
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    client_max_body_size $max;
+    client_header_timeout 15s;
+    client_body_timeout 60s;
+    keepalive_timeout 30s;
+    reset_timedout_connection on;
+
+    # Everything as it comes, to the other machine. Authorization, the
+    # WWW-Authenticate answer and that application's own error pages pass
+    # unchanged (nginx's defaults). No rate limit: such sites are often
+    # APIs that other systems call many times a second.
+    location / {
+        proxy_pass $url;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade           \$http_upgrade;
+        proxy_set_header Connection        \$connection_upgrade;
+        proxy_set_header Host              \$host;
+        proxy_set_header X-Real-IP         \$remote_addr;
+        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Host  \$host;
+        proxy_connect_timeout 10s;
+        proxy_send_timeout 300s;
+        proxy_read_timeout 300s;
+    }
+}
+NGINXEOF
+}
+
 # ── Key exchange: which group each client gets ─
 # X25519MLKEM768 is the post-quantum hybrid key exchange of TLS 1.3 (ML-KEM
 # with X25519). With it, traffic somebody records today stays closed to them
@@ -1091,8 +1202,16 @@ tls_groups_catch_up() {
 # still riding a shared certificate keeps using it. A domain with no
 # certificate at all is skipped loudly — nginx refuses to start otherwise.
 render_active_conf() {  # render_active_conf DOMAIN...
-    local domains=("$@") max d lin rendered=0
+    local domains=("$@") max d u lin rendered=0 fwd
     [ ${#domains[@]} -eq 0 ] && { echo -e "${RED}✗${NC} render_active_conf: no domains"; return 1; }
+    # The forwarded sites (NGINX_FORWARDS) come along on every render. One
+    # that does not read right stops it: nothing is changed.
+    if ! fwd="$(forwards_list)"; then
+        echo -e "  ${RED}✗${NC} Nothing was changed: fix NGINX_FORWARDS in .env (or bash scripts/forward-site.sh list)."
+        return 1
+    fi
+    local fwd_domains=()
+    [ -n "$fwd" ] && mapfile -t fwd_domains < <(printf '%s\n' "$fwd" | awk '{ print $1 }')
     max="$(max_upload)"
     local groups; groups="$(tls_groups)"
 
@@ -1108,6 +1227,7 @@ render_active_conf() {  # render_active_conf DOMAIN...
 #
 # Generated: $(date '+%Y-%m-%d %H:%M:%S')
 # Domains:   ${domains[*]}
+# Forwarded: ${fwd_domains[*]:-(none)}  (NGINX_FORWARDS: sites of other servers)
 # ──────────────────────────────────────────────
 
 # ── Rate Limiting ──────────────────────────────
@@ -1220,7 +1340,8 @@ NGINXEOF
     # output format it does not understand) would otherwise silently take
     # tenants offline — the failure that must never happen here.
     local missing=()
-    for d in "${domains[@]}"; do
+    for d in "${domains[@]}" "${fwd_domains[@]:-}"; do
+        [ -n "$d" ] || continue
         cert_dir_for "$d" >/dev/null || missing+=("$d")
     done
     if [ ${#missing[@]} -gt 0 ] && [ "${EPHEM_ALLOW_DROP:-0}" != "1" ]; then
@@ -1237,6 +1358,8 @@ NGINXEOF
 
     local served=()
     for d in "${domains[@]}"; do
+        # A forwarded site is written below, as one, never as an ePHEM domain.
+        in_list "$d" "${fwd_domains[@]:-}" && continue
         if ! lin="$(cert_dir_for "$d")"; then
             echo -e "  ${YELLOW}!${NC} $d has no certificate — dropped (EPHEM_ALLOW_DROP=1)"
             continue
@@ -1250,6 +1373,20 @@ NGINXEOF
         rm -f "$tmp"
         echo -e "  ${RED}✗${NC} No domain had a usable certificate — nginx config left untouched."
         return 1
+    fi
+
+    # Sites of other servers, after ePHEM's own: active_domains stops at the
+    # marker line, so they are never taken for a domain of ePHEM.
+    if [ -n "$fwd" ]; then
+        printf '\n# ── Forwarded sites: domains of other servers (NGINX_FORWARDS in .env) ──\n' >> "$tmp"
+        while read -r d u; do
+            if ! lin="$(cert_dir_for "$d")"; then
+                echo -e "  ${YELLOW}!${NC} $d (forwarded) has no certificate — dropped (EPHEM_ALLOW_DROP=1)"
+                continue
+            fi
+            _render_forward_block "$d" "$lin" "$u" "$max" >> "$tmp"
+            served+=("$d")
+        done <<< "$fwd"
     fi
 
     # Plain HTTP for the domains served above: on to HTTPS, same name. Last in
@@ -1294,6 +1431,10 @@ _install_active_conf() {  # _install_active_conf TMPFILE
 # HTTP-only server.
 render_http_only_conf() {
     local tmp max
+    if [ -n "$(forward_domains)" ]; then
+        echo -e "  ${YELLOW}!${NC} The forwarded sites ($(forward_domains | xargs)) need HTTPS here too: they are"
+        echo "     off until ePHEM has a domain again, and come back with it (NGINX_FORWARDS keeps them)."
+    fi
     max="$(max_upload)"
     tmp="$(mktemp)"
     if ! sed "s|client_max_body_size[[:space:]]*[0-9]*[MmGg];|client_max_body_size ${max};|g" \
@@ -1422,15 +1563,16 @@ render_proxy_conf() {
 _proxy_conf_template() {
     cat <<'PROXYEOF'
 # ──────────────────────────────────────────────
-# @D@: the nginx on the proxy machine, in front of ePHEM (Odoo 18) on
-# @BIND@ (ephem-deploy, SERVER_ACCESS=proxy).
+# @D@: the nginx in front of ePHEM (Odoo 18) on @BIND@
+# (ephem-deploy, SERVER_ACCESS=proxy). On another machine, or on the Odoo
+# server itself when that address is 127.0.0.1.
 #
 # GENERATED by ephem-deploy on the Odoo server, @DATE@. Its settings live in
 # that server's .env (PROXY_DOMAIN, PROXY_BIND_HOST, NGINX_MAX_UPLOAD,
 # NGINX_RPC_ALLOW, NGINX_RPC_OPEN) and bash manage.sh rewrites this file when
 # one changes. Edit there and copy the file again; a hand edit here is lost.
 #
-# For a proxy machine that runs nginx. One that runs Apache takes
+# For a proxy that is nginx. One that is Apache takes
 # @D@.apache.conf, written next to this file. Use one of the two, never both.
 #
 # What this machine must reach on the Odoo server:
@@ -1438,7 +1580,7 @@ _proxy_conf_template() {
 #   @BIND@ port 8072   chat, notifications and live updates (/websocket)
 # Both, or the site opens and the chat stays silent.
 #
-# Install on the proxy machine:
+# Install on the machine that runs the proxy:
 #   sudo nginx -v           (1.25.1 or newer: see the note on listen below)
 #   sudo cp @D@.conf /etc/nginx/sites-available/@D@
 #   sudo ln -sf /etc/nginx/sites-available/@D@ /etc/nginx/sites-enabled/@D@
@@ -1789,15 +1931,16 @@ _render_rpc_block_apache() {  # _render_rpc_block_apache DOMAIN
 _proxy_conf_template_apache() {
     cat <<'APACHEEOF'
 # ──────────────────────────────────────────────
-# @D@: the Apache on the proxy machine, in front of ePHEM (Odoo 18) on
-# @BIND@ (ephem-deploy, SERVER_ACCESS=proxy).
+# @D@: the Apache in front of ePHEM (Odoo 18) on @BIND@
+# (ephem-deploy, SERVER_ACCESS=proxy). On another machine, or on the Odoo
+# server itself when that address is 127.0.0.1.
 #
 # GENERATED by ephem-deploy on the Odoo server, @DATE@. Its settings live in
 # that server's .env (PROXY_DOMAIN, PROXY_BIND_HOST, NGINX_MAX_UPLOAD,
 # NGINX_RPC_ALLOW, NGINX_RPC_OPEN) and bash manage.sh rewrites this file when
 # one changes. Edit there and copy the file again; a hand edit here is lost.
 #
-# For a proxy machine that runs Apache. One that runs nginx takes @D@.conf,
+# For a proxy that is Apache. One that is nginx takes @D@.conf,
 # written next to this file. Use one of the two, never both.
 #
 # What this machine must reach on the Odoo server:
@@ -1805,7 +1948,7 @@ _proxy_conf_template_apache() {
 #   @BIND@ port 8072   chat, notifications and live updates (/websocket)
 # Both, or the site opens and the chat stays silent.
 #
-# Install on the proxy machine (Debian or Ubuntu):
+# Install on the machine that runs the proxy (Debian or Ubuntu):
 #   sudo a2enmod ssl proxy proxy_http proxy_wstunnel rewrite headers deflate http2
 #   sudo cp @D@.apache.conf /etc/apache2/sites-available/@D@.conf
 #   sudo a2ensite @D@

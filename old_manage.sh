@@ -785,7 +785,7 @@ menu_status() {
     if [ "$(server_access)" = direct ]; then
         echo "  none: Odoo is reached directly on port $(direct_port), no nginx (SERVER_ACCESS=direct)"
     elif [ "$(server_access)" = proxy ]; then
-        echo "  on the proxy machine ($(env_get PROXY_FROM)), which serves https://$(env_get PROXY_DOMAIN)"
+        echo "  on $(proxy_where), which serves https://$(env_get PROXY_DOMAIN)"
         echo "  Its config, for nginx: $(proxy_conf_path "$(env_get PROXY_DOMAIN)")"
         echo "  and for Apache:        $(proxy_conf_path_apache "$(env_get PROXY_DOMAIN)")"
         bash "$SCRIPT_DIR/scripts/proxy-firewall.sh" check || true
@@ -2098,9 +2098,14 @@ security_docker() {
     if printf '%s' "$major" | grep -Eq '^[0-9]+$' && [ "$major" -lt 28 ]; then
         case "$(server_access)" in
             proxy)
-                echo -e "  ${YELLOW}!${NC} Docker $v: before version 28 a machine on the same network as this server can reach a"
-                echo "     published container port past the address it is published on. The proxy firewall drops"
-                echo "     that for Odoo's ports (bash scripts/proxy-firewall.sh status); update Docker all the same." ;;
+                if proxy_is_local; then
+                    echo -e "  ${YELLOW}!${NC} Docker $v: before version 28 a machine on the same network as this server can reach a"
+                    echo "     port published on 127.0.0.1, Odoo's here, past your proxy. Update Docker."
+                else
+                    echo -e "  ${YELLOW}!${NC} Docker $v: before version 28 a machine on the same network as this server can reach a"
+                    echo "     published container port past the address it is published on. The proxy firewall drops"
+                    echo "     that for Odoo's ports (bash scripts/proxy-firewall.sh status); update Docker all the same."
+                fi ;;
             direct)
                 echo -e "  ${YELLOW}!${NC} Docker $v: before version 28 a machine on the same network as this server can reach Odoo's"
                 echo "     port past the address it is published on (DIRECT_BIND_HOST). Update Docker." ;;
@@ -2227,7 +2232,7 @@ menu_security() {
         # Blocked or open on the proxy machine, by the config written here;
         # this server cannot see what that nginx loaded.
         local PF; PF="$(proxy_conf_path "$(env_get PROXY_DOMAIN)")"
-        echo -e "  ${CYAN}→${NC} RPC endpoints: $(rpc_domain_state "$(env_get PROXY_DOMAIN)"), in force once the proxy machine runs $PF"
+        echo -e "  ${CYAN}→${NC} RPC endpoints: $(rpc_domain_state "$(env_get PROXY_DOMAIN)"), in force once your proxy runs $PF"
         [ -f "$PF" ] || echo -e "  ${YELLOW}!${NC} $PF is missing: bash setup.sh writes it (or change any setting in Advanced → RPC endpoints)"
         grep -Eq '^proxy_mode *= *True' "$ODOO_CONF" 2>/dev/null \
             && echo -e "  ${GREEN}✓${NC} Odoo reads the proxy's forwarded headers (proxy_mode): real client addresses, HTTPS links" \
@@ -2308,7 +2313,7 @@ menu_security() {
             echo "     Ask whoever issues it for one with a P-384 or an RSA 3072 key, then put it in (Web access, o)"
         fi
     elif [ "$(server_access)" = proxy ]; then
-        echo -e "  ${CYAN}→${NC} HTTPS key exchange and the certificate: decided on the proxy machine. Post-quantum when its OpenSSL is 3.5 or later (there: openssl version); P-384 before the 256-bit curves takes two lines there (HARDENING.md, section 5f)"
+        echo -e "  ${CYAN}→${NC} HTTPS key exchange and the certificate: decided by your proxy. Post-quantum when its OpenSSL is 3.5 or later (there: openssl version); P-384 before the 256-bit curves takes two lines there (HARDENING.md, section 5f)"
     fi
     [ -n "$DBF" ] \
         && echo -e "  ${GREEN}✓${NC} dbfilter set ($DBF)" \
@@ -2494,7 +2499,7 @@ nginx_setting_apply() {  # nginx_setting_apply KEY VALUE
         PF="$(proxy_conf_path "$(env_get PROXY_DOMAIN)")"
         echo -e "  ${CYAN}→${NC} $KEY=$VAL  (.env), re-rendering $PF"
         if render_proxy_conf; then
-            echo -e "  ${GREEN}✓${NC} Written. Copy it to the proxy machine and reload its nginx"
+            echo -e "  ${GREEN}✓${NC} Written. Copy it into place for your proxy and reload its nginx"
             echo "     (sudo nginx -t && sudo systemctl reload nginx): only then is it in force."
             echo "     An Apache there takes $(proxy_conf_path_apache "$(env_get PROXY_DOMAIN)")"
             echo "     (sudo apachectl configtest && sudo systemctl reload apache2)."
@@ -3160,11 +3165,11 @@ menu_rpc() {
     if [ "$(server_access)" = proxy ]; then
         # One domain, served by the nginx on the proxy machine: the
         # server-wide default is the whole choice, rendered into its config.
-        echo -e "${CYAN}${BOLD}RPC endpoints${NC} (/xmlrpc, /jsonrpc), on the proxy machine"
+        echo -e "${CYAN}${BOLD}RPC endpoints${NC} (/xmlrpc, /jsonrpc), on your proxy"
         echo ""
         echo "  $(env_get PROXY_DOMAIN): $(rpc_domain_state "$(env_get PROXY_DOMAIN)")"
         echo "  Written into $(proxy_conf_path "$(env_get PROXY_DOMAIN)") (nginx)"
-        echo "  and its .apache.conf twin, in force once the proxy machine loads it."
+        echo "  and its .apache.conf twin, in force once your proxy loads it."
         echo ""
         menu_rpc_default
         return 0
@@ -3905,7 +3910,7 @@ menu_main_server() {
         [ "$(server_access)" = direct ] && \
             echo "  Odoo on port $(direct_port), no nginx: items 2, 3 and 10 need nginx (bash setup.sh to switch or change the port)"
         [ "$(server_access)" = proxy ] && \
-            echo "  Behind the nginx on $(env_get PROXY_FROM): domains and SSL live there; 10 and Advanced → RPC rewrite its config file"
+            echo "  Behind $(proxy_where): domains and SSL live there; 10 and Advanced → RPC rewrite its config file"
         echo "  1) Status & health"
         echo "  2) Manage domains — add / remove / certificates"
         echo "  3) SSL — set up HTTPS / show status"

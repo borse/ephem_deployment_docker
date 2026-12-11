@@ -88,6 +88,10 @@ for d in "${NEW_DOMAINS[@]}"; do
         echo -e "${YELLOW}!${NC} $d is already served — skipping"
         continue
     fi
+    if forward_url_of "$d" >/dev/null; then
+        echo -e "${YELLOW}!${NC} $d is forwarded to another server ($(forward_url_of "$d")): bash scripts/forward-site.sh remove $d first — skipping"
+        continue
+    fi
     if printf '%s\n' "${CANDIDATES[@]:-}" | grep -qx "$d"; then
         continue   # listed twice on the command line
     fi

@@ -54,6 +54,15 @@ What this means in practice:
   limit**, because Apache ships no limit on requests per address: on the
   internet, add `mod_evasive`, `mod_qos` or fail2ban on that machine, or use
   nginx there.
+- **Behind your own proxy on this same server** (`SERVER_ACCESS=proxy`,
+  `PROXY_BIND_HOST=127.0.0.1`), Odoo is published on loopback only, which no
+  other machine reaches: no `PROXY_FROM`, no firewall. That proxy is yours to
+  keep up to date; the config setup writes for it carries the same
+  protections as the one for another machine.
+- **Sites of other servers** (`NGINX_FORWARDS`, `scripts/forward-site.sh`)
+  pass through ePHEM's nginx with HSTS and nothing else of ePHEM's: no rate
+  limit, no RPC or database manager rules. Their own application decides
+  who gets in.
 - **Keep Docker at version 28 or later.** Before it, such a machine reaches
   a published container port whatever address the port is published on: a
   port on `127.0.0.1`, on a VPN address (`DIRECT_BIND_HOST`) or behind the
