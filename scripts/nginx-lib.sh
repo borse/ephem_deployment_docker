@@ -103,23 +103,31 @@ certbot_cli() { dc run --rm -T --entrypoint "" certbot certbot "$@" </dev/null; 
 # ...and it carries an openssl binary, which nginx:alpine does not.
 certbot_sh()  { dc run --rm -T --entrypoint sh certbot -c "$1" </dev/null; }
 
-# name <TAB> domain domain ... <TAB> expiry, one line per certificate
+# name <TAB> domain domain ... <TAB> expiry <TAB> key, one line per certificate
+# key: the curve of an elliptic curve key as openssl names it (prime256v1,
+# secp384r1), "rsa" and the size for an RSA key (rsa2048), or "?".
 _CERT_SCAN_SH='
 for d in /etc/letsencrypt/live/*/; do
   [ -f "$d/fullchain.pem" ] || continue
   n=${d%/}; n=${n##*/}
-  s=$(openssl x509 -noout -text -in "$d/fullchain.pem" 2>/dev/null \
+  t=$(openssl x509 -noout -text -in "$d/fullchain.pem" 2>/dev/null)
+  s=$(printf "%s\n" "$t" \
       | grep -A1 "Subject Alternative Name" | tail -1 \
       | tr -d " " | tr "," "\n" | sed -n "s/^DNS://p" | tr "\n" " ")
   e=$(openssl x509 -noout -enddate -in "$d/fullchain.pem" 2>/dev/null | sed "s/notAfter=//")
-  [ -n "$s" ] && printf "%s\t%s\t%s\n" "$n" "$s" "$e"
+  k=$(printf "%s\n" "$t" | sed -n "s/^ *ASN1 OID: *//p" | head -n 1)
+  [ -n "$k" ] || k=$(printf "%s\n" "$t" | sed -n "s/^ *\(RSA \)\{0,1\}Public-Key: *(\([0-9]*\) bit.*/rsa\2/p" | head -n 1)
+  [ -n "$k" ] || k=$(printf "%s\n" "$t" | sed -n "s/^ *Public Key Algorithm: *//p" | head -n 1 | tr -d " ")
+  [ -n "$s" ] && printf "%s\t%s\t%s\t%s\n" "$n" "$s" "$e" "${k:-?}"
 done
 # Certificates of your own (below): read only when there are any.
 if ls -d /etc/letsencrypt/own/*/ >/dev/null 2>&1; then python3 -I -c "$1"; fi
 echo "#scanned"
 '
 
-# own/NAME <TAB> name name ... <TAB> end (seconds since 1970) <TAB> issuer
+# own/NAME <TAB> name name ... <TAB> end (seconds since 1970) <TAB> issuer <TAB> key
+# key: as above, with the curve as the cryptography library names it
+# (secp256r1 is prime256v1).
 _OWN_SCAN_PY='
 import datetime, glob, os, sys, warnings
 warnings.simplefilter("ignore")
@@ -134,6 +142,18 @@ def short(name):
             text = " ".join(str(found[0].value).split())
             return "".join(ch for ch in text if ch.isprintable() and ch != chr(92)) or "?"
     return "?"
+def kind(cert):
+    try:
+        key = cert.public_key()
+        curve = getattr(key, "curve", None)
+        if curve is not None:
+            return str(curve.name).lower()
+        size = getattr(key, "key_size", None)
+        if size:
+            return "rsa%d" % size
+        return type(key).__name__.replace("PublicKey", "").strip("_").lower() or "?"
+    except Exception:
+        return "?"
 for d in sorted(glob.glob("/etc/letsencrypt/own/*/")):
     try:
         if not os.path.isfile(d + "privkey.pem"):
@@ -145,14 +165,14 @@ for d in sorted(glob.glob("/etc/letsencrypt/own/*/")):
             cert.not_valid_after.replace(tzinfo=datetime.timezone.utc)
         names = [n.lower() for n in names if n and all(ch.isalnum() or ch in "*.-" for ch in n)]
         if names:
-            print("own/%s\t%s\t%d\t%s" % (os.path.basename(d.rstrip("/")),
-                  " ".join(names), int(end.timestamp()), short(cert.issuer)))
+            print("own/%s\t%s\t%d\t%s\t%s" % (os.path.basename(d.rstrip("/")),
+                  " ".join(names), int(end.timestamp()), short(cert.issuer), kind(cert)))
     except Exception:
         continue
 '
 
-EPHEM_CERTS_TABLE=""    # Let's Encrypt:  name, domains, expiry
-EPHEM_OWN_TABLE=""      # your own:       name, names, end, issuer
+EPHEM_CERTS_TABLE=""    # Let's Encrypt:  name, domains, expiry, key
+EPHEM_OWN_TABLE=""      # your own:       name, names, end, issuer, key
 certs_refresh() {
     local raw
     raw="$(dc run --rm -T --entrypoint sh certbot -c "$_CERT_SCAN_SH" scan "$_OWN_SCAN_PY" </dev/null 2>/dev/null | tr -d '\r')" || true
@@ -179,6 +199,69 @@ cert_domains_of() {  # cert_domains_of LINEAGE → the names that certificate co
 cert_expiry_of() {  # cert_expiry_of LINEAGE → "Oct 27 20:08:45 2026 GMT"
     certs_ready
     printf '%s\n' "$EPHEM_CERTS_TABLE" | awk -F'\t' -v want="$1" '$1 == want { print $3; exit }'
+}
+
+cert_key_of() {  # cert_key_of LINEAGE → prime256v1, secp384r1, rsa2048...
+    certs_ready
+    printf '%s\n' "$EPHEM_CERTS_TABLE" | awk -F'\t' -v want="$1" '$1 == want { print $4; exit }'
+}
+
+# ── The key of a certificate ──────────────────
+# A certificate proves who the server is with its key. The advisories of
+# December 2026 ask to leave the 256-bit elliptic curves (P-256, and
+# Curve25519 with it) and to use P-384 or RSA 3072 until certificates can be
+# post-quantum (HARDENING.md, section 5f). certbot made P-256 keys by
+# default until its version 5.11, so that is what a server installed before
+# has. Here every new Let's Encrypt certificate is asked for with a P-384
+# key, whatever the certbot in the image would choose by itself.
+CERT_KEY_ARGS=(--key-type ecdsa --elliptic-curve secp384r1)
+CERT_KEY_TEXT="P-384"
+
+cert_key_is_256() {  # cert_key_is_256 KEY → 0 for a key on a 256-bit elliptic curve
+    case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
+        prime256v1|secp256r1|secp256k1|ed25519|x25519) return 0 ;;
+    esac
+    return 1
+}
+
+cert_key_text() {  # cert_key_text KEY → how a person reads it
+    local k; k="$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')"
+    case "$k" in
+        prime256v1|secp256r1) echo "P-256" ;;
+        secp384r1)            echo "P-384" ;;
+        secp521r1)            echo "P-521" ;;
+        ed25519)              echo "Ed25519" ;;
+        rsa[0-9]*)            echo "RSA ${k#rsa}" ;;
+        ""|"?")               echo "unknown" ;;
+        *)                    echo "$1" ;;
+    esac
+}
+
+# Give an existing Let's Encrypt certificate a new key of the kind above,
+# now. The same names, a new certificate: it counts against Let's Encrypt's
+# limit of five identical certificates a week, so once is fine. certbot
+# writes the new key kind into that certificate's renewal settings, and its
+# later renewals keep it. --no-random-sleep-on-renew: without a terminal
+# certbot waits up to eight minutes before a renewal, which is meant for
+# the nightly loop and not for somebody who is waiting.
+rekey_cert() {  # rekey_cert LINEAGE
+    certbot_cli renew --cert-name "$1" --force-renewal "${CERT_KEY_ARGS[@]}" \
+        --non-interactive --no-random-sleep-on-renew
+}
+
+# Does the renewal loop that runs ask for P-384 (docker-compose.yml)? A
+# server that took the newer scripts and has not recreated the container
+# since still runs the loop of before, which renews a P-256 certificate as
+# P-256. One-off runs (issuing, deleting) have another entrypoint and never
+# match.
+certbot_loop_asks_p384() {
+    local cid
+    for cid in $(dc ps -aq certbot 2>/dev/null); do
+        case "$(docker inspect -f '{{json .Config.Entrypoint}}' "$cid" 2>/dev/null)" in
+            *"--elliptic-curve secp384r1"*) return 0 ;;
+        esac
+    done
+    return 1
 }
 
 lineage_exists() { cert_lineages | grep -qx "$1"; }
@@ -208,7 +291,7 @@ shared_lineages() {
 issue_cert() {  # issue_cert DOMAIN EMAIL — one certificate, one name
     local d="$1" email="$2"
     certbot_cli certonly --webroot -w /var/www/certbot \
-        -d "$d" --cert-name "$d" \
+        -d "$d" --cert-name "$d" "${CERT_KEY_ARGS[@]}" \
         --email "$email" --agree-tos --no-eff-email \
         --non-interactive --keep-until-expiring
 }
@@ -221,14 +304,14 @@ reissue_cert() {  # reissue_cert LINEAGE EMAIL DOMAIN...
     local args=() d out rc
     for d in "$@"; do args+=(-d "$d"); done
     out="$(certbot_cli certonly --webroot -w /var/www/certbot \
-        "${args[@]}" --cert-name "$lin" \
+        "${args[@]}" --cert-name "$lin" "${CERT_KEY_ARGS[@]}" \
         --email "$email" --agree-tos --no-eff-email \
         --non-interactive --force-renewal --renew-with-new-domains 2>&1)"; rc=$?
     # certbot older than that flag: the same run without it, where a changed
     # name list is accepted by default rather than confirmed.
     if [ $rc -ne 0 ] && printf '%s' "$out" | grep -qi "unrecognized arguments"; then
         out="$(certbot_cli certonly --webroot -w /var/www/certbot \
-            "${args[@]}" --cert-name "$lin" \
+            "${args[@]}" --cert-name "$lin" "${CERT_KEY_ARGS[@]}" \
             --email "$email" --agree-tos --no-eff-email \
             --non-interactive --force-renewal 2>&1)"; rc=$?
     fi
@@ -291,6 +374,7 @@ own_cert_exists()    { certs_ready; [ -n "$(_own_field "$1" 1)" ]; }
 own_cert_names_of()  { certs_ready; _own_field "$1" 2; }    # may hold *.names
 own_cert_end_of()    { certs_ready; _own_field "$1" 3; }
 own_cert_issuer_of() { certs_ready; _own_field "$1" 4; }
+own_cert_key_of()    { certs_ready; _own_field "$1" 5; }    # secp256r1, secp384r1, rsa2048...
 
 # The certificate of your own for DOMAIN, by the three rules above. Reads the
 # table in memory only. With a second argument, that certificate is left out
@@ -902,28 +986,53 @@ $(_render_dbmgr_block)
 NGINXEOF
 }
 
-# ── Key exchange: the post-quantum group ──────
+# ── Key exchange: which group each client gets ─
 # X25519MLKEM768 is the post-quantum hybrid key exchange of TLS 1.3 (ML-KEM
 # with X25519). With it, traffic somebody records today stays closed to them
-# when they have a quantum computer later. Current browsers offer it; a
-# client that does not know it takes X25519 as before, so nobody is locked
-# out.
+# when they have a quantum computer later, and it stays closed as long as
+# one of its two halves holds. Current browsers offer it.
 #
-# nginx knows the name only when its OpenSSL is 3.5 or later, and an nginx
-# that does not know it refuses the whole config. So the nginx that will
-# load the config is asked first, with a config of one server that names the
-# group and nothing else (ssl_reject_handshake: no certificate needed).
-# A running nginx is asked in its own container, a stopped one through its
-# image. No answer counts as no. /tmp is the container's own scratch space.
+# For a client that does not offer it, the order matters since December
+# 2026: the advisories of that month ask to leave the 256-bit elliptic
+# curves (X25519, P-256) and keep P-384 until everything is post-quantum
+# (HARDENING.md, section 5f). So the list is, best first:
+#
+#   X25519MLKEM768 / secp384r1 / X25519:prime256v1
+#
+# The slashes are the groups of OpenSSL 3.5: nginx takes a key exchange from
+# the first group the client knows anything of, and asks the client again
+# when it had guessed a later one. A plain list with colons does not do
+# that: there the client's first guess wins, which is X25519 for nearly
+# every client, whatever stands first (tried against nginx 1.26 and 1.31).
+# The 256-bit curves stay last, for a client that knows nothing else: nobody
+# is locked out.
+#
+# An nginx whose OpenSSL is older than 3.5 knows neither the post-quantum
+# name nor the slashes, and refuses the whole config for either. So the
+# nginx that will load the config is asked first, with a config of one
+# server that names the list and nothing else (ssl_reject_handshake: no
+# certificate needed). A running nginx is asked in its own container, a
+# stopped one through its image. No answer counts as no. /tmp is the
+# container's own scratch space. Such an nginx gets the plain list: with the
+# server's order preferred (ssl_prefer_server_ciphers on, below) its TLS 1.2
+# clients land on P-384 too, its TLS 1.3 clients stay on their first guess,
+# and the Security check says to update nginx.
 #
 # EPHEM_NGINX_PQ=yes or no skips the question: for the test suite.
 TLS_GROUP_PQ="X25519MLKEM768"
-TLS_GROUPS_CLASSIC="X25519:prime256v1:secp384r1"
+TLS_GROUP_BRIDGE="secp384r1"
+TLS_GROUPS_LAST="X25519:prime256v1"
+TLS_GROUPS_BEST="$TLS_GROUP_PQ/$TLS_GROUP_BRIDGE/$TLS_GROUPS_LAST"      # OpenSSL 3.5 or later
+TLS_GROUPS_PQ_PLAIN="$TLS_GROUP_PQ:$TLS_GROUP_BRIDGE:$TLS_GROUPS_LAST"  # the name known, the slashes not
+TLS_GROUPS_CLASSIC="$TLS_GROUP_BRIDGE:$TLS_GROUPS_LAST"                 # an older nginx
 
-nginx_knows_pq() {
-    case "${EPHEM_NGINX_PQ:-}" in yes) return 0 ;; no) return 1 ;; esac
+nginx_takes_groups() {  # nginx_takes_groups LIST → 0 when this server's nginx loads a config with it
+    case "${EPHEM_NGINX_PQ:-}" in
+        yes) return 0 ;;
+        no)  case "$1" in *"$TLS_GROUP_PQ"*|*/*) return 1 ;; *) return 0 ;; esac ;;
+    esac
     local conf run
-    conf="pid /tmp/ephem-pq.pid; error_log stderr; events {} http { server { listen 127.0.0.1:65443 ssl; ssl_reject_handshake on; ssl_ecdh_curve $TLS_GROUP_PQ; } }"
+    conf="pid /tmp/ephem-pq.pid; error_log stderr; events {} http { server { listen 127.0.0.1:65443 ssl; ssl_reject_handshake on; ssl_ecdh_curve $1; } }"
     # shellcheck disable=SC2016  # $1 and $f are for the shell in the container
     run='f=/tmp/ephem-pq.conf; printf "%s\n" "$1" > "$f" && nginx -t -q -c "$f"; rc=$?; rm -f "$f" /tmp/ephem-pq.pid; exit $rc'
     if [ "$(nginx_state)" = running ]; then
@@ -933,30 +1042,47 @@ nginx_knows_pq() {
     fi
 }
 
-tls_groups() {  # → the list for ssl_ecdh_curve, the post-quantum group first when nginx knows it
-    if nginx_knows_pq; then echo "$TLS_GROUP_PQ:$TLS_GROUPS_CLASSIC"; else echo "$TLS_GROUPS_CLASSIC"; fi
+nginx_knows_pq() { nginx_takes_groups "$TLS_GROUP_PQ"; }
+
+tls_groups() {  # → the list for ssl_ecdh_curve: the best one this server's nginx takes
+    local list
+    for list in "$TLS_GROUPS_BEST" "$TLS_GROUPS_PQ_PLAIN"; do
+        if nginx_takes_groups "$list"; then echo "$list"; return 0; fi
+    done
+    echo "$TLS_GROUPS_CLASSIC"
 }
 
-# Is the group in the config nginx serves from? (the file, no container asked)
+# The list in the config nginx serves from (the file, no container asked).
+tls_groups_in_conf() {
+    awk '$1 == "ssl_ecdh_curve" { sub(/;.*/, "", $2); print $2; exit }' "$NGINX_ACTIVE" 2>/dev/null
+}
+
+# Is the post-quantum group in that list?
 tls_pq_in_conf() {
-    grep -Eq "^[[:space:]]*ssl_ecdh_curve[[:space:]]+([^;]*:)?${TLS_GROUP_PQ}[:;]" "$NGINX_ACTIVE" 2>/dev/null
+    case ":$(tls_groups_in_conf | tr '/' ':'):" in *":$TLS_GROUP_PQ:"*) return 0 ;; esac
+    return 1
 }
 
-# After nginx itself changed (a new image): write the config again when its
-# key exchange line no longer matches what this nginx can do. Nothing is
-# touched on a server without HTTPS, or when the line is already right.
+# Write the config again when its key exchange line is not the one this
+# server's nginx should have: after nginx itself changed (a new image), or
+# after an update of these scripts changed the list. Nothing is touched on a
+# server without HTTPS, or when the line is already right.
 tls_groups_catch_up() {
     nginx_in_use >/dev/null 2>&1 || return 0
     ssl_is_configured || return 0
-    local has=no can=no
-    tls_pq_in_conf && has=yes
-    nginx_knows_pq && can=yes
-    [ "$has" = "$can" ] && return 0
-    if [ "$can" = yes ]; then
-        echo -e "  ${CYAN}→${NC} This nginx knows the post-quantum key exchange ($TLS_GROUP_PQ): writing its config again"
-    else
-        echo -e "  ${CYAN}→${NC} This nginx does not know the key exchange group its config names ($TLS_GROUP_PQ): writing its config again"
-    fi
+    local has want
+    has="$(tls_groups_in_conf)"; want="$(tls_groups)"
+    [ "$has" = "$want" ] && return 0
+    case "$has|$want" in
+        *"$TLS_GROUP_PQ"*"|"*"$TLS_GROUP_PQ"*)
+            echo -e "  ${CYAN}→${NC} The key exchange line of the nginx config is an older one (P-384 now goes before the 256-bit curves): writing its config again" ;;
+        *"|"*"$TLS_GROUP_PQ"*)
+            echo -e "  ${CYAN}→${NC} This nginx knows the post-quantum key exchange ($TLS_GROUP_PQ): writing its config again" ;;
+        *"$TLS_GROUP_PQ"*"|"*)
+            echo -e "  ${CYAN}→${NC} This nginx does not know the key exchange group its config names ($TLS_GROUP_PQ): writing its config again" ;;
+        *)
+            echo -e "  ${CYAN}→${NC} The key exchange line of the nginx config is an older one (P-384 now goes first): writing its config again" ;;
+    esac
     rerender_active_conf
 }
 
@@ -1032,17 +1158,22 @@ map \$upstream_http_content_security_policy \$ephem_csp {
 # ── TLS, for every HTTPS server below ─────────
 # One place, in the http context, so the catch-all server and each domain
 # negotiate alike (a connection is set up before nginx knows which server
-# it is for). TLS 1.2 with forward secrecy and AEAD ciphers only; TLS 1.3
-# uses its own fixed suites. The client picks among them (Mozilla
-# "intermediate"), which is why prefer_server_ciphers is off.
+# it is for). TLS 1.2 with forward secrecy and AEAD ciphers only (the list
+# of Mozilla "intermediate"); TLS 1.3 uses its own fixed suites. The
+# server's order counts (prefer_server_ciphers on): that is what lets a
+# TLS 1.2 client be given P-384 below, and it is why the 256-bit ciphers
+# stand first. Every cipher of the list is a sound one.
 ssl_protocols TLSv1.2 TLSv1.3;
-ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
-ssl_prefer_server_ciphers off;
-# Key exchange. X25519MLKEM768, when it stands first, is the post-quantum
-# hybrid: what is recorded today stays closed to a quantum computer later.
-# A browser that offers it gets it, any other takes X25519 as before. It is
-# written only when this server's nginx knows the name (OpenSSL 3.5 or
-# later); bash setup.sh writes this file again after nginx was updated.
+ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256;
+ssl_prefer_server_ciphers on;
+# Key exchange, best first. X25519MLKEM768 is the post-quantum hybrid: what
+# is recorded today stays closed to a quantum computer later. A browser
+# that offers it gets it. Any other client gets P-384 (secp384r1), and a
+# 256-bit curve (X25519, P-256) only when it knows nothing else: those are
+# the curves the advisories of December 2026 ask to leave. The slashes make
+# that order hold whatever the client guessed first; they and the first
+# name are written only when this server's nginx knows them (OpenSSL 3.5
+# or later). bash setup.sh writes this file again after nginx was updated.
 ssl_ecdh_curve ${groups};
 ssl_session_cache shared:SSL:10m;
 ssl_session_timeout 1d;
@@ -1409,6 +1540,10 @@ server {
     # X25519MLKEM768 by itself, and X25519 to a client that does not know it.
     # An older OpenSSL offers X25519 only, and would refuse a config that
     # names the new group. Which one this machine has: openssl version
+    # P-384 in place of X25519 for a client without the hybrid (the
+    # advisories of December 2026 ask to leave the 256-bit curves) takes
+    # two lines here, with OpenSSL 3.5 or later only: they are in the
+    # ePHEM repository, HARDENING.md, section 5f.
     # A resumed TLS session skips most of the handshake: one round trip less
     # per reconnect, which counts on slow links.
     ssl_session_cache shared:@P@_ssl:10m;
@@ -1729,6 +1864,9 @@ LogFormat "%a %t \"%r\" %>s %B us=%D \"%{Referer}i\" \"%{User-Agent}i\"" @P@_tim
     # Apache then offers the post-quantum hybrid X25519MLKEM768 by itself, and
     # X25519 to a client that does not know it. Which one this machine has:
     # openssl version
+    # P-384 in place of X25519 for a client without the hybrid (the
+    # advisories of December 2026 ask to leave the 256-bit curves): see the
+    # ePHEM repository, HARDENING.md, section 5f.
 
     # ── Security headers ──────────────────────
     # HSTS: browsers never try plain HTTP again for a year, so the session

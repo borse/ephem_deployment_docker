@@ -297,6 +297,10 @@ server's address filled in):
   certificate then changes nothing on the ePHEM server), else a self signed
   certificate, which protects the connection just as well (README has the
   one command). ePHEM cannot present a client certificate.
+- Optional, for the curve of that connection's key exchange (section 5f):
+  `ssl_ecdh_curve = 'secp384r1'` in `postgresql.conf` (from PostgreSQL 18
+  on the setting is named `ssl_groups`) gives P-384 in place of a 256-bit
+  curve. ePHEM connects either way.
 - One line in `pg_hba.conf` for the role, and no wider one:
   `hostssl  all  ROLE  EPHEM_SERVER_ADDRESS/32  scram-sha-256`.
   `hostssl` refuses a connection without TLS on the server's side as well.
@@ -352,7 +356,7 @@ instead of a Let's Encrypt one:
   1.3, set once for every domain); the certificate does not change them,
   nor the key exchange (section 5f).
 
-## 5f. Post-quantum encryption: what is covered
+## 5f. Post-quantum encryption, and the 256-bit curves: what is covered
 
 The risk that counts today is "record now, decrypt later": somebody keeps a
 copy of encrypted traffic, or of an encrypted file, and opens it once a
@@ -361,22 +365,72 @@ of connections that cross the internet, and files that are kept for years.
 A certificate is another matter: its signature cannot be broken after the
 fact, only while it is in use.
 
+**December 2026: the 256-bit curves.** A joint statement of ONCD, NSA and
+CISA (2 December 2026) says that AI models have made discoveries that
+affect some of the cryptography in use today, with no immediate and
+widespread threat. NSA's advice that came with it ("Immediate Actions to
+Push Toward Post-Quantum") asks to find and leave, among other things,
+elliptic curves other than P-384 and P-521, and EdDSA. That names the
+256-bit curves nearly everything uses: P-256, X25519 and Ed25519. RSA is not
+on that list (3072 bits or more for a new key), and nothing said so far
+touches the post-quantum algorithms. No attack has been published: this is
+a precaution, and ePHEM takes it wherever it locks nobody out.
+
 | Part | Where it stands |
 |---|---|
-| Browser to the nginx on the server | Post-quantum key exchange (`X25519MLKEM768`) when the server's nginx knows it, which takes OpenSSL 3.5 or later. A browser that does not offer it uses X25519 as before |
-| Browser to a proxy on another machine | That machine's OpenSSL decides. From 3.5 on (Ubuntu 26.04) nginx and Apache offer it by themselves with the config ePHEM writes; an older one (Ubuntu 24.04) does not |
-| Backups (`BACKUP_AGE_RECIPIENT`) | Post-quantum with a key of that kind, which needs age 1.3 or later on the server: README → Backups, "A post-quantum key". A classic key is not |
-| ePHEM to a database on another server | Classic: the app image carries OpenSSL 3.0, which has no post-quantum key exchange. Keep that connection on a private network (section 5d) |
-| Certificates, Let's Encrypt or your own | Classic everywhere: no public authority issues post-quantum certificates yet |
-| SSH to the server | Ubuntu 24.04 and 26.04 prefer a post-quantum key exchange by default (OpenSSH 9.0 and later) |
+| Browser to the nginx on the server | Post-quantum key exchange (`X25519MLKEM768`) when the server's nginx knows it, which takes OpenSSL 3.5 or later. It is a hybrid, and holds as long as one of its two halves does. A client that does not offer it is given P-384 when it knows that curve, which nearly all do, and a 256-bit curve (X25519, P-256) only when it knows nothing else |
+| Browser to a proxy on another machine | That machine's OpenSSL decides. From 3.5 on (Ubuntu 26.04) nginx and Apache offer the post-quantum key exchange by themselves with the config ePHEM writes; an older one (Ubuntu 24.04) does not. P-384 for the other clients takes two lines there (below) |
+| Let's Encrypt certificates | Classic: no public authority issues post-quantum certificates yet. The key is P-384 for every new certificate. One whose key is on P-256 gets a P-384 key at its next renewal, or now with `bash scripts/rekey-certs.sh` |
+| A certificate of your own | Whoever issues it decides. Ask for a P-384 or an RSA 3072 key; the Security check names one whose key is on a 256-bit curve |
+| Backups (`BACKUP_AGE_RECIPIENT`) | Post-quantum with a key of that kind, a hybrid too, which needs age 1.3 or later on the server: README → Backups, "A post-quantum key". A classic key is not, and rests on X25519 alone: the Security check warns of it |
+| ePHEM to a database on another server | Classic: the app image carries OpenSSL 3.0, which has no post-quantum key exchange. Keep that connection on a private network (section 5d). The curve is the database server's choice: P-256 or X25519 as PostgreSQL comes, P-384 with one line there (section 5d) |
+| SSH to the server | Ubuntu 24.04 and 26.04 prefer a post-quantum key exchange by default (OpenSSH 9.0 and later). The keys people log in with are theirs: an Ed25519 key is on a 256-bit curve, an RSA key of 3072 bits or more is not |
+| Deploy keys for the ePHEM modules | New ones are RSA 4096. An Ed25519 one made before keeps working; a new one (`bash scripts/request-addons-access.sh`) has to be put in its place on GitHub by the ePHEM team |
 
 Nothing to switch on for the first row: `bash setup.sh` writes the nginx
 config with it, and the Security check (`bash manage.sh`, `v`, then `c`)
-has a line "HTTPS key exchange" that says whether it is on. When that line
-says the server's nginx is too old, it names the two commands that update
-it. An nginx that does not know the group would refuse a config that names
-it, which is why ePHEM asks the nginx first and never writes the name for
-one that does not.
+has a line "HTTPS key exchange" that says where this server stands. When
+that line says the server's nginx is too old, it names the two commands
+that update it. An nginx that does not know a name in the list would refuse
+the whole config, which is why ePHEM asks the nginx first and writes only a
+list it takes:
+
+| The server's nginx | The line ePHEM writes | A client without the post-quantum key exchange gets |
+|---|---|---|
+| OpenSSL 3.5 or later | `ssl_ecdh_curve X25519MLKEM768/secp384r1/X25519:prime256v1;` | P-384, on TLS 1.3 and 1.2 |
+| An older OpenSSL | `ssl_ecdh_curve secp384r1:X25519:prime256v1;` | P-384 on TLS 1.2; on TLS 1.3 the curve it asks for first, mostly X25519 |
+
+The slashes are what make the difference. In a plain list the client's
+first choice wins whatever the order says; with the list in groups nginx
+asks the client again for a curve of an earlier group when it knows one.
+`ssl_prefer_server_ciphers on` does the same for TLS 1.2. The six ciphers
+are the ones of before, the 256-bit ones first.
+
+**The certificates.** `bash scripts/rekey-certs.sh --list` shows the key of
+each one, and without an argument the script gives every Let's Encrypt
+certificate on P-256 a new one with a P-384 key (the same name, no
+downtime, and well within Let's Encrypt's limit of five a week for a name).
+An RSA certificate is left as it is unless you add `--all`.
+
+**A proxy on another machine.** ePHEM cannot ask that machine which OpenSSL
+it has, so the file it writes for it leaves the key exchange to it. With
+OpenSSL 3.5 or later there (`openssl version`), these two lines in the
+server block of port 443 give the order of the first row. Test before the
+reload (`nginx -t`, `apachectl configtest`): an older OpenSSL refuses them.
+
+```nginx
+ssl_prefer_server_ciphers on;      # in place of "off"
+ssl_ecdh_curve X25519MLKEM768/secp384r1/X25519:prime256v1;
+```
+
+```apache
+SSLHonorCipherOrder on
+SSLOpenSSLConfCmd Groups X25519MLKEM768/secp384r1/X25519:prime256v1
+```
+
+Add them again after you copy a newer file from ePHEM over the old one.
+The certificate on that machine is its own certbot's: a P-384 key with
+`certbot renew --cert-name YOUR.DOMAIN --force-renewal --key-type ecdsa --elliptic-curve secp384r1`.
 
 ## 6. Backups that survive the server
 
@@ -431,6 +485,14 @@ echo | openssl s_client -connect 127.0.0.1:443 -servername YOUR.DOMAIN 2>/dev/nu
 # "Negotiated TLS1.3 group: X25519MLKEM768". An older OpenSSL cannot ask for
 # it and shows "Server Temp Key: X25519" whatever the server offers.
 echo | openssl s_client -connect YOUR.DOMAIN:443 -servername YOUR.DOMAIN 2>/dev/null | grep -i 'negotiated\|temp key'
+# P-384 before the 256-bit curves (section 5f), asked as a client that knows
+# no post-quantum key exchange and wants X25519 first. Expect secp384r1 in
+# the answer, from any OpenSSL (TLS 1.2 as well: add -tls1_2 and take
+# -groups away). X25519 there: the Security check says why.
+echo | openssl s_client -connect YOUR.DOMAIN:443 -servername YOUR.DOMAIN -groups X25519:secp384r1 2>/dev/null | grep -i 'negotiated\|temp key'
+# The key of each certificate (expect P-384, or RSA; P-256 is what
+# bash scripts/rekey-certs.sh changes)
+bash scripts/rekey-certs.sh --list
 
 # Nobody gets a certificate for a name that is not yours (expect a failed
 # handshake, no certificate printed), nor by IP address

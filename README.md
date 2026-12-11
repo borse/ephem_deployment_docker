@@ -368,7 +368,7 @@ A self signed certificate is made on the database server in one command:
 
 ```bash
 # on the database server; server.key stays there, server.crt is public
-openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+openssl req -x509 -newkey rsa:3072 -nodes -days 3650 \
   -subj "/CN=db.ephem.local" -addext "subjectAltName=DNS:db.ephem.local" \
   -keyout server.key -out server.crt
 ```
@@ -1418,8 +1418,11 @@ purpose: `age-keygen -pq=false -o ephem-backup-key.txt` (age 1.4 or later).
 **A post-quantum key.** age has two kinds of keys. The classic kind
 (`age1...`, one short line) works with the age Ubuntu installs. A backup
 encrypted to it is closed today, but somebody who kept a copy could open it
-once a quantum computer exists. The post-quantum kind (`age1pq1...`, one
-line of about 2000 characters) closes that too:
+once a quantum computer exists. It also rests on one 256-bit curve (X25519)
+and nothing else, and those curves are what the advisories of December 2026
+ask to leave (HARDENING.md, section 5f), so the Security check warns of
+such a key. The post-quantum kind (`age1pq1...`, one line of about 2000
+characters) closes both:
 
 ```bash
 # On your ADMIN machine, with age 1.3 or later (check: age --version):
@@ -1615,6 +1618,7 @@ recognised from its files, and the menu offers to record it.
 | Add domain(s) | `bash manage.sh`, `w`, then `a`, or `bash scripts/add-domain.sh new.domain.com other.domain.com` |
 | Remove domain(s) | `bash manage.sh`, `w`, then `r`, or `bash scripts/remove-domain.sh old.domain.com` |
 | One certificate per domain (migrate) | `bash manage.sh`, `w`, then `c`, or `bash scripts/split-certs.sh` |
+| The key of each certificate, and a P-384 key for the Let's Encrypt ones still on P-256 | `bash scripts/rekey-certs.sh --list`, then `bash scripts/rekey-certs.sh` |
 | HTTPS with your own certificate (no Let's Encrypt): put in, renew, remove | `bash manage.sh`, `w`, then `o`, or `bash scripts/own-cert.sh install DOMAIN FILES` |
 | Create an empty database | `bash manage.sh`, `d`, then `n` |
 | Duplicate a database | `bash manage.sh`, `d`, then `d`, or `bash scripts/duplicate-db.sh source target1 target2` |
@@ -1805,6 +1809,8 @@ ephem-deploy/
 │   ├── add-domain.sh               ← Add domains (one certificate each)
 │   ├── remove-domain.sh            ← Stop serving domains, delete their Let's Encrypt certificates
 │   ├── split-certs.sh              ← Split one shared certificate into one per domain
+│   ├── rekey-certs.sh              ← The key of each certificate; a P-384 key for the Let's Encrypt ones still on P-256 (HARDENING.md, section 5f)
+│   ├── test-cert-keys.sh           ← Developer machine: tests of the above and of the renewal loop, with the real certbot and a throwaway authority
 │   ├── nginx-lib.sh                ← Shared nginx/certificate helpers used by the above
 │   ├── stack-lib.sh                ← Shared mode/instance helpers: EPHEM_MODE, compose files, filestore volumes
 │   ├── ssh-hostkeys-lib.sh         ← Trusts GitHub's SSH host keys only when they match GitHub's published fingerprints; finds the way that answers (port 22, or port 443)
@@ -1895,13 +1901,21 @@ ephem-deploy/
   warns from 30 days before it ends: renewing it is yours
 - Post-quantum key exchange for HTTPS (`X25519MLKEM768`): traffic somebody
   records today stays closed to them when they have a quantum computer
-  later. Current browsers use it, older ones connect as before. It is on
-  when the server's nginx knows it (OpenSSL 3.5 or later; the Security
-  check says which this server is). With a proxy on another machine, that
-  machine's OpenSSL decides. Not post-quantum: the certificates themselves
-  (no public authority issues such ones yet), the connection to a database
-  on another server, and backups unless their key is of that kind
-  ([Backups](#backups)). The whole picture: HARDENING.md, section 5f
+  later. Current browsers use it. It is on when the server's nginx knows it
+  (OpenSSL 3.5 or later; the Security check says which this server is).
+  With a proxy on another machine, that machine's OpenSSL decides. Not
+  post-quantum: the certificates themselves (no public authority issues
+  such ones yet), the connection to a database on another server, and
+  backups unless their key is of that kind ([Backups](#backups)). The whole
+  picture: HARDENING.md, section 5f
+- The 256-bit elliptic curves (P-256, X25519, Ed25519), which the
+  advisories of December 2026 ask to leave, are used only where nothing
+  else is possible: a client without the post-quantum key exchange is given
+  P-384 and falls back to a 256-bit curve only when it knows no other,
+  Let's Encrypt certificates get a P-384 key (`bash scripts/rekey-certs.sh`
+  moves the ones made before), and new deploy keys are RSA 4096. The
+  Security check names what is left on such a curve: a certificate, or a
+  classic backup key
 - Containers run with dropped capabilities and `no-new-privileges`; the
   office converter and its gate also have a read only filesystem
 - `bash manage.sh`, `v`, then `c` (Security check) shows every item above as it stands on

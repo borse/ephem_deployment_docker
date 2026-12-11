@@ -57,7 +57,9 @@ echo "Generating deploy key..."
 mkdir -p ~/.ssh
 chmod 700 ~/.ssh
 
-ssh-keygen -t ed25519 -f "$DEPLOY_KEY" -C "ephem-addons-${SERVER_NAME}" -N "" -q
+# RSA 4096, not Ed25519: the 256-bit curves are the ones the advisories of
+# December 2026 ask to leave (HARDENING.md, section 5f).
+ssh-keygen -t rsa -b 4096 -f "$DEPLOY_KEY" -C "ephem-addons-${SERVER_NAME}" -N "" -q
 
 chmod 600 "$DEPLOY_KEY"
 chmod 644 "${DEPLOY_KEY}.pub"

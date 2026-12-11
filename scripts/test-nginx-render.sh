@@ -34,7 +34,7 @@ certs_refresh() { EPHEM_CERTS_TABLE=$'a.example.org\ta.example.org\tx\nb.example
 # nginx:alpine can do, as it does on a server. There is no compose project
 # here: the library's own question, with docker run standing in for docker
 # compose.
-pq_ask() (  # pq_ask IMAGE → 0 when that nginx knows the post-quantum group
+pq_ask() (  # pq_ask IMAGE [LIST] → 0 when that nginx takes the list (default: the post-quantum group)
     img="$1"
     dc() {
         case "$*" in
@@ -43,7 +43,7 @@ pq_ask() (  # pq_ask IMAGE → 0 when that nginx knows the post-quantum group
             *) echo "unexpected: dc $*" >&2; return 1 ;;
         esac
     }
-    EPHEM_NGINX_PQ="" nginx_knows_pq
+    EPHEM_NGINX_PQ="" nginx_takes_groups "${2:-$TLS_GROUP_PQ}"
 )
 if pq_ask nginx:alpine; then export EPHEM_NGINX_PQ=yes; else export EPHEM_NGINX_PQ=no; fi
 
@@ -129,7 +129,7 @@ for state in "True:0" ":0" "False:1"; do
     out="$(nginx_t "$f")" && ok "ODOO_LIST_DB='$v' / https: nginx -t" || { bad "ODOO_LIST_DB='$v' / https: nginx -t"; printf '%s\n' "$out" | sed 's/^/      /'; }
 done
 
-echo; echo "Key exchange: the post-quantum group, only for an nginx that knows it"
+echo; echo "Key exchange: post-quantum, then P-384, then the 256-bit curves, as far as nginx knows how"
 nginx_t_img() {  # nginx_t_img IMAGE FILE
     docker run --rm --add-host odoo:127.0.0.1 \
         -v "$2:/etc/nginx/conf.d/default.conf:ro" -v "$T/le:/etc/letsencrypt:ro" "$1" nginx -t 2>&1
@@ -140,16 +140,29 @@ pq_ask nginx:1.26-alpine && bad "nginx 1.26 (OpenSSL 3.3) is taken to know X2551
 pq_ask nginx:1.18-alpine && bad "nginx 1.18 (OpenSSL 1.1.1) is taken to know X25519MLKEM768" || ok "nginx 1.18 (OpenSSL 1.1.1) is asked: it does not know the group"
 [ "$EPHEM_NGINX_PQ" = yes ] && ok "this machine's nginx:alpine is asked: it knows the group" \
     || echo "  (this machine's nginx:alpine does not know the group: docker pull nginx:alpine, then the checks with a current nginx run too)"
+pq_ask nginx:1.26-alpine "secp384r1/X25519:prime256v1" && bad "nginx 1.26 is taken to know the grouped list (the slashes)" || ok "nginx 1.26 is asked for a grouped list (slashes): it does not know that either"
+pq_ask nginx:1.26-alpine "$TLS_GROUPS_CLASSIC" && ok "nginx 1.26 takes the plain list" || bad "nginx 1.26 refuses the plain list $TLS_GROUPS_CLASSIC"
+if [ "$EPHEM_NGINX_PQ" = yes ]; then
+    pq_ask nginx:alpine "$TLS_GROUPS_BEST" && ok "this machine's nginx:alpine takes the grouped list" || bad "this machine's nginx:alpine knows the group and refuses $TLS_GROUPS_BEST"
+fi
 printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\n' > "$T/.env"
 EPHEM_NGINX_PQ=no render_active_conf a.example.org b.example.org >/dev/null; f="$T/out/groups_classic.conf"; cp "$NGINX_ACTIVE" "$f"
-[ "$(grep -c '^ssl_ecdh_curve ' "$f")" -eq 1 ] && grep -qx 'ssl_ecdh_curve X25519:prime256v1:secp384r1;' "$f" \
-    && ok "for an nginx that does not know it: the line as it was" || bad "for an nginx that does not know it: $(grep '^ssl_ecdh_curve' "$f")"
+[ "$(grep -c '^ssl_ecdh_curve ' "$f")" -eq 1 ] && grep -qx 'ssl_ecdh_curve secp384r1:X25519:prime256v1;' "$f" \
+    && ok "for an nginx that does not know it: a plain list, P-384 first" || bad "for an nginx that does not know it: $(grep '^ssl_ecdh_curve' "$f")"
+[ "$(grep -c '^ssl_prefer_server_ciphers ' "$f")" -eq 1 ] && grep -qx 'ssl_prefer_server_ciphers on;' "$f" \
+    && ok "the server's order counts (what gives a TLS 1.2 client P-384)" || bad "ssl_prefer_server_ciphers: $(grep '^ssl_prefer_server_ciphers' "$f")"
+grep -q '^ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:' "$f" \
+    && [ "$(grep '^ssl_ciphers ' "$f" | tr ':' '\n' | wc -l)" -eq 6 ] \
+    && ok "the same six ciphers, the 256-bit ones first" || bad "ssl_ciphers: $(grep '^ssl_ciphers' "$f")"
+is_list() { [ "$(tls_groups_in_conf)" = "$1" ]; }
+is_list "secp384r1:X25519:prime256v1" && ok "the list is read back from the config" || bad "tls_groups_in_conf reads '$(tls_groups_in_conf)'"
 tls_pq_in_conf && bad "tls_pq_in_conf sees the group in a config without it" || ok "and the config is read as without the group"
 out="$(nginx_t_img nginx:1.26-alpine "$f")" && ok "nginx 1.26 loads that config" || { bad "nginx 1.26 refuses the config without the group"; printf '%s\n' "$out" | sed 's/^/      /'; }
 EPHEM_NGINX_PQ=yes render_active_conf a.example.org b.example.org >/dev/null; f="$T/out/groups_pq.conf"; cp "$NGINX_ACTIVE" "$f"
-[ "$(grep -c '^ssl_ecdh_curve ' "$f")" -eq 1 ] && grep -qx 'ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;' "$f" \
-    && ok "for an nginx that knows it: the group stands first, the others stay" || bad "for an nginx that knows it: $(grep '^ssl_ecdh_curve' "$f")"
+[ "$(grep -c '^ssl_ecdh_curve ' "$f")" -eq 1 ] && grep -qx 'ssl_ecdh_curve X25519MLKEM768/secp384r1/X25519:prime256v1;' "$f" \
+    && ok "for an nginx that knows it: the group first, then P-384, the 256-bit curves last, in groups" || bad "for an nginx that knows it: $(grep '^ssl_ecdh_curve' "$f")"
 tls_pq_in_conf && ok "and the config is read as with the group" || bad "tls_pq_in_conf misses the group"
+is_list "X25519MLKEM768/secp384r1/X25519:prime256v1" && ok "the grouped list is read back from the config" || bad "tls_groups_in_conf reads '$(tls_groups_in_conf)'"
 out="$(nginx_t_img nginx:1.26-alpine "$f")" && bad "nginx 1.26 loads a config that names the group" \
     || { printf '%s\n' "$out" | grep -q 'SSL_CTX_set1_curves_list' && ok "nginx 1.26 refuses a config that names the group: why nginx is asked first" || { bad "nginx 1.26 refused it for another reason"; printf '%s\n' "$out" | sed 's/^/      /'; }; }
 if [ "$EPHEM_NGINX_PQ" = yes ]; then
@@ -166,6 +179,17 @@ cp "$T/out/groups_classic.conf" "$NGINX_ACTIVE"
 cp "$T/out/groups_pq.conf" "$NGINX_ACTIVE"
 [ "$(catch_up yes)" = kept ]  && ok "after an update: the group there and an nginx that knows it, left alone" || bad "the group there, nginx knows it: written again"
 [ "$(catch_up no)" = again ]  && ok "the group there and an nginx that does not know it: written again without it" || bad "the group there, nginx does not know it: left alone"
+# A config written before December 2026: its line is an older one whatever
+# this nginx knows.
+sed 's|^ssl_ecdh_curve .*|ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1:secp384r1;|' "$T/out/groups_pq.conf" > "$NGINX_ACTIVE"
+tls_pq_in_conf && ok "a config from before: its plain line is read as with the group" || bad "tls_pq_in_conf misses the group in the older plain line"
+[ "$(catch_up yes)" = again ] && ok "a config from before, with the group: written again for the grouped list" || bad "older line with the group, nginx knows the groups: left alone"
+[ "$(catch_up no)" = again ]  && ok "the same config and an nginx that does not know the group: written again" || bad "older line with the group, nginx does not know it: left alone"
+sed 's|^ssl_ecdh_curve .*|ssl_ecdh_curve X25519:prime256v1:secp384r1;|' "$T/out/groups_classic.conf" > "$NGINX_ACTIVE"
+tls_pq_in_conf && bad "tls_pq_in_conf sees the group in the older classic line" || ok "a config from before, without the group: read as without it"
+[ "$(catch_up no)" = again ]  && ok "written again for an nginx that does not know the group (P-384 first)" || bad "older classic line, old nginx: left alone"
+[ "$(catch_up yes)" = again ] && ok "and for one that does" || bad "older classic line, current nginx: left alone"
+cp "$T/out/groups_pq.conf" "$NGINX_ACTIVE"
 printf 'SERVER_ACCESS=proxy\nPROXY_DOMAIN=a.example.org\nNGINX_MAX_UPLOAD=250M\n' > "$T/.env"
 [ "$(catch_up no)" = kept ]   && ok "behind a proxy on another machine: nothing is written here" || bad "proxy mode: a config was written"
 printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\n' > "$T/.env"
@@ -388,6 +412,25 @@ if docker run -d --name "$TC" --add-host odoo:127.0.0.1 -p 127.0.0.1::443 -p 127
         && ok "a client that offers X25519 only (an older browser): connects as before" || bad "a client that offers X25519 only was refused"
     out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -groups prime256v1 </dev/null 2>&1)"
     printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && ok "a client that offers P-256 only: connects as before" || bad "a client that offers P-256 only was refused"
+    # P-384 before the 256-bit curves. This client asks for X25519 first and
+    # knows P-384 too, as nearly every client without the post-quantum group
+    # does. TLS 1.3: only the grouped list of OpenSSL 3.5 makes nginx ask it
+    # again. TLS 1.2: the server's order does, on any nginx.
+    P384='(Server|Peer) Temp Key: ECDH, (secp384r1|P-384)'
+    if [ "$EPHEM_NGINX_PQ" = yes ]; then
+        out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -tls1_3 -groups X25519:secp384r1 </dev/null 2>&1)"
+        printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && printf '%s\n' "$out" | grep -Eq "$P384" \
+            && ok "TLS 1.3, a client that asks for X25519 first and knows P-384: given P-384" || bad "TLS 1.3, X25519 then P-384 offered: $(printf '%s\n' "$out" | grep -E 'Temp Key' | xargs)"
+        out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -tls1_3 -groups prime256v1:secp384r1 </dev/null 2>&1)"
+        printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && printf '%s\n' "$out" | grep -Eq "$P384" \
+            && ok "TLS 1.3, a client that asks for P-256 first and knows P-384: given P-384" || bad "TLS 1.3, P-256 then P-384 offered: $(printf '%s\n' "$out" | grep -E 'Temp Key' | xargs)"
+    fi
+    out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -tls1_2 </dev/null 2>&1)"
+    printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && printf '%s\n' "$out" | grep -Eq "$P384" \
+        && ok "TLS 1.2, a client that knows P-384: given P-384" || bad "TLS 1.2 client: $(printf '%s\n' "$out" | grep -E 'Temp Key' | xargs)"
+    out="$(openssl s_client -connect "127.0.0.1:$P" -servername a.example.org -tls1_2 -curves X25519 </dev/null 2>&1)"
+    printf '%s\n' "$out" | grep -q 'BEGIN CERTIFICATE' && printf '%s\n' "$out" | grep -Eq '(Server|Peer) Temp Key: X25519,' \
+        && ok "TLS 1.2, a client that knows X25519 only: still connects" || bad "TLS 1.2, X25519 only: refused"
     # Database manager closed (ODOO_LIST_DB=False): refused by nginx itself.
     printf 'NGINX_MAX_UPLOAD=250M\nNGINX_RPC_ALLOW=\nNGINX_RPC_OPEN=\nODOO_LIST_DB=False\n' > "$T/.env"
     render_active_conf a.example.org b.example.org >/dev/null

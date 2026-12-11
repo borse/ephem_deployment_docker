@@ -349,7 +349,11 @@ services:
     read_only: true
     pids_limit: 256
     logging: *default-logging
-    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --quiet; sleep 12h & wait $${!}; done'"
+    # --elliptic-curve: a certificate whose key is on the curve P-256 (what
+    # certbot made by default until its version 5.11) gets a P-384 key at
+    # its next renewal, and keeps that from then on. An RSA key stays RSA.
+    # Now instead of then: bash scripts/rekey-certs.sh
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --quiet --elliptic-curve secp384r1; sleep 12h & wait $${!}; done'"
 
 volumes:
   postgres-data:

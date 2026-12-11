@@ -1,3 +1,109 @@
+# Updating an Existing Server (December 2026: P-384 before the 256-bit curves)
+
+A change of the deploy scripts only: no image, no data, no module update.
+A server that pulls and does nothing else runs exactly as before; one setup
+run brings it in line.
+
+Why: a joint statement of ONCD, NSA and CISA (2 December 2026) says that AI
+models have made discoveries that affect some of the cryptography in use
+today, with no immediate and widespread threat, and NSA's advice that came
+with it asks to leave, among other things, elliptic curves other than P-384
+and P-521, and EdDSA. That names the 256-bit curves nearly everything uses:
+P-256, X25519, Ed25519. No attack has been published. ePHEM takes the
+precaution wherever it locks nobody out. The post-quantum key exchange of
+the update before this one stays first: it is what the same advice asks
+for.
+
+What it delivers:
+
+1. **HTTPS: P-384 for a client without the post-quantum key exchange.**
+   Such a client (an older browser, most scripts and API clients) was given
+   X25519. It is now given P-384 when it knows that curve, which nearly all
+   do, and a 256-bit curve only when it knows nothing else: nobody is
+   locked out. For TLS 1.3 this takes an nginx with OpenSSL 3.5 or later,
+   the same one the post-quantum key exchange takes; an older nginx does it
+   for TLS 1.2 only, and the Security check says so and names the two
+   commands that update nginx. The six ciphers are the ones of before, the
+   256-bit ones first, and the server's order now counts.
+2. **Let's Encrypt certificates with a P-384 key.** Every new certificate
+   is asked for with one. A certificate whose key is on P-256 (what certbot
+   made by default for years) gets a P-384 key at its next renewal, and
+   `bash scripts/rekey-certs.sh` does it now: a new certificate for the
+   same name, no downtime. A certificate with an RSA key is left as it is.
+   A certificate of your own is never touched: its key is made by whoever
+   issues it.
+3. **The Security check names what is left on a 256-bit curve.** Its line
+   "HTTPS key exchange" tells the three cases apart (all of it, the
+   post-quantum part only, neither). A new line names each certificate
+   whose key is on such a curve, Let's Encrypt or your own. A classic
+   backup key (`age1...`), which rests on X25519 alone, is now a warning
+   and no longer a green line.
+4. **New deploy keys are RSA 4096**, not Ed25519. A key made before keeps
+   working and nothing has to be sent again.
+5. **In the documentation**: the self signed certificate for a database on
+   another server is made with RSA 3072 (README), one optional line for
+   that server gives its connection P-384 (HARDENING.md, section 5d), and
+   two lines do the same on a proxy machine (section 5f).
+
+The whole picture, part by part: HARDENING.md, section 5f.
+
+## Steps (run on each server)
+
+```bash
+cd ~/ephem-deploy
+git pull
+bash setup.sh                    # Enter keeps every answer
+bash scripts/rekey-certs.sh      # servers with Let's Encrypt certificates
+```
+
+Setup restarts Odoo (a short interruption), writes the nginx config again,
+tested first and rolled back if nginx refuses it, and starts the renewal
+loop with the new option. `rekey-certs.sh` shows what it will change, asks
+Let's Encrypt for one new certificate for each name still on P-256 and
+reloads nginx. It can also wait: each of those certificates changes at its
+next renewal, within 60 days.
+
+Without a setup run: any change in `bash manage.sh`, Web access (`w`), `u`
+or `p`, writes the nginx config again with no interruption, and
+`docker compose up -d certbot` starts the renewal loop with the new option.
+
+Not needed on a server with direct access. Behind a proxy on another
+machine the two lines of HARDENING.md, section 5f, go on that machine.
+
+## Verify afterwards
+
+```bash
+# Everything in one place: the lines "HTTPS key exchange", "certificate
+# keys" and "backups are encrypted"
+bash manage.sh        # v (Status and checks), then c (Security check)
+
+# The line nginx was given (expect X25519MLKEM768/secp384r1/X25519:prime256v1;
+# secp384r1:X25519:prime256v1 on an nginx older than OpenSSL 3.5)
+grep '^ssl_ecdh_curve' nginx/active.conf
+
+# What a client without the post-quantum key exchange gets (expect secp384r1)
+echo | openssl s_client -connect YOUR.DOMAIN:443 -servername YOUR.DOMAIN -groups X25519:secp384r1 2>/dev/null | grep -i 'negotiated\|temp key'
+
+# The key of each certificate (expect P-384, or RSA)
+bash scripts/rekey-certs.sh --list
+
+# The renewal loop that runs (expect --elliptic-curve secp384r1 in it)
+docker inspect -f '{{.Config.Entrypoint}}' ephem-certbot
+```
+
+Then open ePHEM in a browser: the padlock, and a chat message from one
+user to another without a reload.
+
+## Rolling back
+
+```bash
+git checkout <previous commit>
+bash setup.sh         # Enter keeps every answer
+```
+
+The nginx config and the renewal loop are the ones of before again. A
+certificate that got a P-384 key keeps it, which no browser minds.
+
 # Updating an Existing Server (December 2026: the database can be on another server)
 
 A change of the deploy scripts only: no image, no data, no module update.

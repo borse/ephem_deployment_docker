@@ -253,6 +253,8 @@ install a.crt a.key chain.crt && ok "a certificate put in" || bad "a certificate
 is "it is listed"                                      "$(own_certs | xargs)" a.example.org
 is "with its names"                                    "$(own_cert_names_of a.example.org)" a.example.org
 is "its issuer"                                        "$(own_cert_issuer_of a.example.org)" "Test Issuing Authority"
+is "its key"                                           "$(own_cert_key_of a.example.org)" rsa2048
+is "the key of the Let's Encrypt one"                  "$(cert_key_of le.example.net)" rsa2048
 END_A="$(own_cert_end_of a.example.org)"
 [[ "$END_A" =~ ^[0-9]+$ ]] && is "and its end, in days" "$(own_cert_days "$END_A")" 399 || bad "its end is not a number: '$END_A'"
 is "the Let's Encrypt list does not show it"           "$(cert_lineages | xargs)" le.example.net
@@ -404,6 +406,13 @@ render_http_only_conf >/dev/null
 is "back on plain HTTP: no warning, nothing is served"   "$(own_cert_warning | wc -l | tr -d ' ')" 0
 rm -f "$OWN_CERT_STAMP"
 is "no file: no warning, and no error"                   "$(own_cert_warning 2>&1 | wc -l | tr -d ' ')" 0
+
+echo; echo "The key of a certificate (what the Security check names: HARDENING.md, section 5f)"
+install ec.crt ec-sec1.key chain.crt && ok "a certificate with a P-256 key put in" || bad "the P-256 certificate could not be put in"
+is "its key is read"                                     "$(own_cert_key_of ec.example.org)" secp256r1
+cert_key_is_256 "$(own_cert_key_of ec.example.org)" && ok "and counts as a 256-bit curve" || bad "secp256r1 is not seen as a 256-bit curve"
+cert_key_is_256 "$(own_cert_key_of a.example.org)" && bad "an RSA key is taken for a 256-bit curve" || ok "an RSA key does not"
+is "said for people"                                     "$(cert_key_text "$(own_cert_key_of ec.example.org)") / $(cert_key_text "$(own_cert_key_of a.example.org)")" "P-256 / RSA 2048"
 
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

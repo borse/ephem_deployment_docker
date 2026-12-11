@@ -997,7 +997,9 @@ ensure_deploy_key() {  # ensure_deploy_key NAME HOST
     key=$(deploy_key_for "$1"); alias=$(deploy_alias_for "$1")
     mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
     if [ ! -f "$key" ]; then
-        ssh-keygen -t ed25519 -f "$key" -C "ephem-addons-$(hostname 2>/dev/null || echo unknown)-$1" -N "" -q
+        # RSA 4096, not Ed25519: the 256-bit curves are the ones the
+        # advisories of December 2026 ask to leave (HARDENING.md, 5f).
+        ssh-keygen -t rsa -b 4096 -f "$key" -C "ephem-addons-$(hostname 2>/dev/null || echo unknown)-$1" -N "" -q
         chmod 600 "$key"; chmod 644 "$key.pub"
     fi
     if ! grep -q "^Host $alias\$" "$cfg" 2>/dev/null; then
