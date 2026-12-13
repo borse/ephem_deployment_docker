@@ -1670,6 +1670,7 @@ recognised from its files, and the menu offers to record it.
 | Add domain(s) | `bash manage.sh`, `w`, then `a`, or `bash scripts/add-domain.sh new.domain.com other.domain.com` |
 | Remove domain(s) | `bash manage.sh`, `w`, then `r`, or `bash scripts/remove-domain.sh old.domain.com` |
 | One certificate per domain (migrate) | `bash manage.sh`, `w`, then `c`, or `bash scripts/split-certs.sh` |
+| After a `git pull`: apply what these scripts changed for a server set up before. Numbered setup updates, lowest first; the first one brings encryption up to date (nginx, its config, the renewal, certificate keys) with no restart of Odoo | `bash manage.sh`, `u`, then `s`, or `bash scripts/server-update.sh` (`--check` only looks) |
 | The key of each certificate, and a P-384 key for the Let's Encrypt ones still on P-256 | `bash scripts/rekey-certs.sh --list`, then `bash scripts/rekey-certs.sh` |
 | HTTPS with your own certificate (no Let's Encrypt): put in, renew, remove | `bash manage.sh`, `w`, then `o`, or `bash scripts/own-cert.sh install DOMAIN FILES` |
 | Create an empty database | `bash manage.sh`, `d`, then `n` |
@@ -1863,6 +1864,11 @@ ephem-deploy/
 │   ├── split-certs.sh              ← Split one shared certificate into one per domain
 │   ├── rekey-certs.sh              ← The key of each certificate; a P-384 key for the Let's Encrypt ones still on P-256 (HARDENING.md, section 5f)
 │   ├── test-cert-keys.sh           ← Developer machine: tests of the above and of the renewal loop, with the real certbot and a throwaway authority
+│   ├── server-update.sh            ← After a git pull: applies the setup updates this server has not applied yet, lowest number first, and records the version in .env (EPHEM_SETUP_VERSION); manage.sh, u, then s
+│   ├── updates/                    ← The setup updates, one numbered file each (001-encryption.sh); the newest number is the setup version of these scripts
+│   ├── encryption-update.sh        ← Update 1 at work: what on this server is still from before (nginx, its config, the renewal, certificate keys), applied in one go
+│   ├── test-server-update.sh       ← Developer machine: tests of the setup version, the order of updates and the menu's lines (no Docker)
+│   ├── test-encryption-update.sh   ← Developer machine: tests of update 1 on a throwaway stack as a server set up before has it
 │   ├── nginx-lib.sh                ← Shared nginx/certificate helpers used by the above
 │   ├── stack-lib.sh                ← Shared mode/instance helpers: EPHEM_MODE, compose files, filestore volumes
 │   ├── ssh-hostkeys-lib.sh         ← Trusts GitHub's SSH host keys only when they match GitHub's published fingerprints; finds the way that answers (port 22, or port 443)
@@ -1968,6 +1974,12 @@ ephem-deploy/
   moves the ones made before), and new deploy keys are RSA 4096. The
   Security check names what is left on such a curve: a certificate, or a
   classic backup key
+- A server set up before an update of these scripts keeps the encryption
+  it had until it is applied. The server has a setup version, the scripts
+  have theirs; the first screen of `bash manage.sh` says after a
+  `git pull` when the two differ, and one option brings nginx, its config,
+  the renewal and the certificates up to date, with no restart of Odoo:
+  `u`, then `s`, or `bash scripts/server-update.sh`
 - Containers run with dropped capabilities and `no-new-privileges`; the
   office converter and its gate also have a read only filesystem
 - `bash manage.sh`, `v`, then `c` (Security check) shows every item above as it stands on

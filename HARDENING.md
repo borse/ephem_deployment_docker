@@ -396,13 +396,17 @@ a precaution, and ePHEM takes it wherever it locks nobody out.
 | SSH to the server | Ubuntu 24.04 and 26.04 prefer a post-quantum key exchange by default (OpenSSH 9.0 and later). The keys people log in with are theirs: an Ed25519 key is on a 256-bit curve, an RSA key of 3072 bits or more is not |
 | Deploy keys for the ePHEM modules | New ones are RSA 4096. An Ed25519 one made before keeps working; a new one (`bash scripts/request-addons-access.sh`) has to be put in its place on GitHub by the ePHEM team |
 
-Nothing to switch on for the first row: `bash setup.sh` writes the nginx
-config with it, and the Security check (`bash manage.sh`, `v`, then `c`)
-has a line "HTTPS key exchange" that says where this server stands. When
-that line says the server's nginx is too old, it names the two commands
-that update it. An nginx that does not know a name in the list would refuse
-the whole config, which is why ePHEM asks the nginx first and writes only a
-list it takes:
+Nothing to switch on for the first row on a new server: `bash setup.sh`
+writes the nginx config with it. A server set up before keeps what it had
+until it is applied: its setup version is then behind the one of these
+scripts, the first screen of `bash manage.sh` says so after a `git pull`,
+and Update (`u`), then `s`, or `bash scripts/server-update.sh`, brings
+nginx, its config, the renewal and the certificates up to date in one go,
+with no restart of Odoo (update 1, `scripts/updates/001-encryption.sh`).
+The Security check (`v`, then `c`) has a line "HTTPS key exchange" that
+says where this server stands. An nginx that does not know a name in the list
+would refuse the whole config, which is why ePHEM asks the nginx first and
+writes only a list it takes:
 
 | The server's nginx | The line ePHEM writes | A client without the post-quantum key exchange gets |
 |---|---|---|
@@ -502,6 +506,13 @@ echo | openssl s_client -connect YOUR.DOMAIN:443 -servername YOUR.DOMAIN -groups
 # The key of each certificate (expect P-384, or RSA; P-256 is what
 # bash scripts/rekey-certs.sh changes)
 bash scripts/rekey-certs.sh --list
+# All of section 5f that a script can apply, looked at in one go (expect
+# "Nothing to apply"; it changes nothing with --check)
+bash scripts/encryption-update.sh --check
+
+# The setup version of this server and of these scripts (expect the same
+# number twice; it changes nothing with --check)
+bash scripts/server-update.sh --check
 
 # Nobody gets a certificate for a name that is not yours (expect a failed
 # handshake, no certificate printed), nor by IP address

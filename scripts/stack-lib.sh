@@ -211,6 +211,60 @@ ephem_mode_save() {  # ephem_mode_save MODE
     EPHEM_MODE="$m"; EPHEM_MODE_SOURCE=env
 }
 
+# ── Setup version ─────────────────────────────
+# A git pull changes these scripts, not the server: what was set up before
+# stays as it was. Whatever a server has to do once to be as these scripts
+# set one up today is a numbered update, one file in scripts/updates/:
+#
+#     scripts/updates/001-encryption.sh
+#
+# The number of the newest file is the setup version of these scripts. The
+# number of the last update a server has applied is its own:
+# EPHEM_SETUP_VERSION in .env. A server from before the numbers has none,
+# which counts as 0; a new server starts at the version of the scripts that
+# set it up (setup.sh). scripts/server-update.sh applies what lies between
+# the two, in order, and writes the number after each one. The first screen
+# of manage.sh says when there is something to apply: two numbers are
+# compared, no container is asked.
+#
+# An update file is run with bash from the repo root. It must be safe to run
+# on a server that needs nothing of it, and to run twice. It ends with 0
+# when the server is as it should be, with anything else when it is not: the
+# server then stays at the version before, and later updates wait. Its first
+# lines tell people what it is:
+#
+#     # title: one line, what the update is
+#     # does:  what it changes on the server
+#     # stops: what is interrupted, and for how long
+SETUP_UPDATES_DIR="$EPHEM_ROOT/scripts/updates"
+
+setup_updates() {  # → "NUMBER <TAB> FILE", one line for each update, lowest number first
+    local f n
+    for f in "$SETUP_UPDATES_DIR"/[0-9][0-9][0-9]-*.sh; do
+        [ -f "$f" ] || continue
+        n="${f##*/}"; n="${n%%-*}"
+        printf '%d\t%s\n' "$((10#$n))" "$f"
+    done | sort -n
+}
+
+setup_version_scripts() { setup_updates | tail -n 1 | cut -f1 | grep . || echo 0; }
+
+setup_version_server() {
+    local v; v="$(env_get EPHEM_SETUP_VERSION)"
+    case "$v" in
+        ''|*[!0-9]*) echo 0 ;;
+        *)           echo "$((10#$v))" ;;
+    esac
+}
+
+setup_updates_pending() {  # the lines of setup_updates this server has not applied
+    setup_updates | awk -F'\t' -v here="$(setup_version_server)" '$1 > here'
+}
+
+setup_update_field() {  # setup_update_field FILE title|does|stops → that line of its head
+    awk -v k="# $2:" 'index($0, k) == 1 { v = substr($0, length(k) + 1); sub(/^[ \t]+/, "", v); print v; exit }' "$1" 2>/dev/null
+}
+
 # Production only: how people reach Odoo (SERVER_ACCESS in .env, chosen in
 # setup.sh → Server deploy, switched by running setup.sh again):
 #   nginx   nginx on 80/443 in front of Odoo, domains and HTTPS (the default,

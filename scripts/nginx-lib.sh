@@ -267,6 +267,21 @@ certbot_loop_asks_p384() {
     return 1
 }
 
+# The other way round, for what can be changed without being asked twice:
+# a renewal container is there, and it runs the loop of before. No container
+# at all is not "the one of before": nothing renews there, and nothing is
+# started that was not running.
+certbot_loop_is_old() {
+    local cid found=1
+    for cid in $(dc ps -aq certbot 2>/dev/null); do
+        case "$(docker inspect -f '{{json .Config.Entrypoint}}' "$cid" 2>/dev/null)" in
+            *"--elliptic-curve secp384r1"*) return 1 ;;
+            *"certbot renew"*)              found=0 ;;
+        esac
+    done
+    return $found
+}
+
 lineage_exists() { cert_lineages | grep -qx "$1"; }
 
 # Which certificate should serve this domain? Its own if it has one, otherwise
@@ -1196,6 +1211,63 @@ tls_groups_catch_up() {
     esac
     rerender_active_conf
 }
+
+# ── Encryption from before ────────────────────
+# A git pull changes these scripts, not the server: what was set up before
+# stays as it was until somebody applies the newer way. What can be behind,
+# each found without changing anything:
+#
+#   nginx-image    the server's nginx is too old for the key exchange list
+#                  of today (OpenSSL older than 3.5): a newer image is needed
+#   nginx-conf     the nginx config was written before: its key exchange
+#                  line is not the one this nginx should have
+#   renewal-loop   the certbot container still runs the renewal of before
+#   cert NAME      a Let's Encrypt certificate nginx serves, with a key on a
+#                  256-bit curve
+#
+# and what only a person can change, which is named and never touched:
+#
+#   own NAME       a certificate of your own that nginx serves, with such a key
+#   backup-key     backups encrypted to a classic age key
+#
+# enc_pending prints them, one "KIND <TAB> NAME" a line, and
+# scripts/encryption-update.sh applies the first four. That script is update
+# 1 of this server's setup (scripts/updates/, scripts/server-update.sh).
+
+enc_pending() {  # → the lines above; 2 when the server could not be asked (Docker down, no nginx image)
+    local want has dir lin
+    case "$(_env_val SERVER_ACCESS)" in direct|proxy) return 0 ;; esac
+    ssl_is_configured || return 0
+    want="$(tls_groups)"
+    if [ "$want" != "$TLS_GROUPS_BEST" ]; then
+        # No answer counts as no (nginx_takes_groups). Before nginx is called
+        # too old: the same question with the list every nginx takes. Refused
+        # as well means that nobody answered.
+        nginx_takes_groups "$TLS_GROUPS_CLASSIC" || return 2
+        printf 'nginx-image\t\n'
+    fi
+    has="$(tls_groups_in_conf)"
+    if [ "$has" != "$want" ]; then printf 'nginx-conf\t%s\n' "$has"; fi
+    if certbot_loop_is_old; then printf 'renewal-loop\t\n'; fi
+    # HTTPS is on, so there is at least one certificate: an empty scan is a
+    # scan that did not run.
+    certs_refresh
+    [ -n "$EPHEM_CERTS_TABLE$EPHEM_OWN_TABLE" ] || return 2
+    for dir in $(active_certs | cut -f2 | awk '!seen[$0]++'); do
+        case "$dir" in
+            live/*) lin="${dir#live/}"; if cert_key_is_256 "$(cert_key_of "$lin")"; then printf 'cert\t%s\n' "$lin"; fi ;;
+            own/*)  lin="${dir#own/}";  if cert_key_is_256 "$(own_cert_key_of "$lin")"; then printf 'own\t%s\n' "$lin"; fi ;;
+        esac
+    done
+    case "$(_env_val BACKUP_AGE_RECIPIENT)" in
+        ""|age1pq1*) ;;
+        *)           printf 'backup-key\t\n' ;;
+    esac
+    return 0
+}
+
+# Of such lines on stdin, the ones scripts/encryption-update.sh applies.
+enc_todo() { awk -F'\t' '$1 == "nginx-image" || $1 == "nginx-conf" || $1 == "renewal-loop" || $1 == "cert"'; }
 
 # Write nginx/active.conf from scratch for exactly these domains.
 # Each domain is served by its own certificate when it has one; a domain

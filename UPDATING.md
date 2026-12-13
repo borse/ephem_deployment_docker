@@ -1,3 +1,107 @@
+# Updating an Existing Server (December 2026: a setup version, and one command for what a server applies after a pull)
+
+A change of the deploy scripts only: no image, no data, no module update.
+Nothing changes on a server until you say so.
+
+What it delivers:
+
+1. **A setup version.** A `git pull` changes these scripts, not the
+   server: what was set up before stays as it was. From now on, whatever
+   a server has to do once to be as these scripts set one up today is a
+   numbered update, one file in `scripts/updates/`. The number of the
+   newest file is the setup version of these scripts. The number of the
+   last update a server applied is its own, kept in `.env`
+   (`EPHEM_SETUP_VERSION`). A server from before the numbers is at 0. A
+   server set up new starts at the version of the scripts.
+2. **The menu says when the two differ.** The first screen of
+   `bash manage.sh` then has a line such as "These scripts are at setup
+   version 1, this server is at 0: one update to apply", with the title of
+   each update. Two numbers are compared: nothing is downloaded and no
+   container is asked to draw the screen. Status (`v`) has the same in its
+   table, and a run of `bash setup.sh` ends with it.
+3. **One option applies what lies between: Update (`u`), then `s`**, or
+   `bash scripts/server-update.sh`. It shows both versions and each
+   update with what it changes and what it interrupts, asks once, and
+   runs them lowest number first. The number in `.env` moves after each
+   update that finished. An update that does not finish stops the run:
+   the server stays at the version before, the updates after it wait, and
+   the same command goes on from there. `--check` only looks.
+4. **Update 1: encryption.** It is what the two entries about encryption
+   below asked for by hand (the post-quantum key exchange, and P-384
+   before the 256-bit curves): no setup run, no nginx commands typed, no
+   `rekey-certs.sh`. It finds what this server still has from before and
+   applies it, in this order:
+   - downloads a newer nginx when the one that runs is too old. This is
+     the one step with an interruption: a few seconds without the site.
+     The config this server has is tried on the new nginx first, and an
+     nginx that does not start is taken back;
+   - writes the nginx config again, tested first, rolled back if refused;
+   - starts the renewal of certificates with the command of today;
+   - gives each Let's Encrypt certificate nginx serves with a P-256 key a
+     new one with a P-384 key.
+
+   Odoo is not restarted and no database is touched. A server that did
+   those steps by hand, or one with direct access or behind your own
+   proxy, has nothing left: the update finds that, changes nothing, and
+   the server is at version 1. The same work without the number is
+   `bash scripts/encryption-update.sh` (`--check` only looks).
+5. **What only a person can change is named and left alone**: a
+   certificate of your own with a key on a 256-bit curve, and backups
+   encrypted to a classic key.
+6. **The Security check** names this one command in place of the separate
+   ones.
+7. **Later entries of this file** that need something done on each server
+   come with an update of their own, and their steps are the two below.
+
+## Steps (run on each server)
+
+```bash
+cd ~/ephem-deploy
+git pull
+bash manage.sh                       # its first screen says what there is to apply: u, then s
+# or, without the menu:
+bash scripts/server-update.sh
+```
+
+A server that does not reach Docker Hub keeps its nginx and gets
+everything else. Update 1 then counts as not finished: the server stays
+at version 0, the line stays on the first screen, and the same command
+finishes it once the server reaches Docker Hub. For a server that never
+will, `bash scripts/server-update.sh --mark 1` records the update as
+dealt with by hand; the Security check goes on saying that its nginx is
+too old for the post-quantum key exchange. Behind a reverse proxy you run
+yourself, the two lines of HARDENING.md, section 5f, go on that proxy.
+
+## Verify afterwards
+
+```bash
+# Expect both versions the same and "Nothing to apply"
+bash scripts/server-update.sh --check
+
+# Update 1 by itself: expect "Nothing to apply" (and, under "Left for you",
+# what only a person can change)
+bash scripts/encryption-update.sh --check
+
+# The first screen has no line about setup updates any more; the Security
+# check has the lines "HTTPS key exchange" and "certificate keys"
+bash manage.sh        # v (Status and checks), then c (Security check)
+
+# What a client without the post-quantum key exchange gets (expect secp384r1)
+echo | openssl s_client -connect YOUR.DOMAIN:443 -servername YOUR.DOMAIN -groups X25519:secp384r1 2>/dev/null | grep -i 'negotiated\|temp key'
+```
+
+## Rolling back
+
+```bash
+git checkout <previous commit>
+```
+
+Nothing on the server depends on this change: `EPHEM_SETUP_VERSION` is a
+line of `.env` that older scripts do not read. What update 1 applied is
+the subject of the entry "P-384 before the 256-bit curves" below, which
+says how to go back on it. To have an update run again, put the server
+below it: `bash scripts/server-update.sh --mark 0`.
+
 # Updating an Existing Server (December 2026: your own proxy on this server, sites of other servers)
 
 A change of the deploy scripts only: no image, no data, no module update.
@@ -47,8 +151,8 @@ What it delivers:
    do, and a 256-bit curve only when it knows nothing else: nobody is
    locked out. For TLS 1.3 this takes an nginx with OpenSSL 3.5 or later,
    the same one the post-quantum key exchange takes; an older nginx does it
-   for TLS 1.2 only, and the Security check says so and names the two
-   commands that update nginx. The six ciphers are the ones of before, the
+   for TLS 1.2 only, and the Security check says so and names the command
+   that updates it. The six ciphers are the ones of before, the
    256-bit ones first, and the server's order now counts.
 2. **Let's Encrypt certificates with a P-384 key.** Every new certificate
    is asked for with one. A certificate whose key is on P-256 (what certbot
@@ -73,6 +177,11 @@ What it delivers:
 The whole picture, part by part: HARDENING.md, section 5f.
 
 ## Steps (run on each server)
+
+Since the setup version (the first entry of this file) there is one
+command for all of it, with no restart of Odoo:
+`bash scripts/server-update.sh` (in the menu: `u`, then `s`). The steps as
+they were, which still work:
 
 ```bash
 cd ~/ephem-deploy

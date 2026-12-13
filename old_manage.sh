@@ -2260,20 +2260,23 @@ menu_security() {
     # machine that machine decides; with no HTTPS here there is nothing to
     # say.
     if [ "$(server_access)" = nginx ] && ssl_is_configured; then
-        local TLS_HAS TLS_WANT
+        # ENC_FIX: something below is what scripts/encryption-update.sh
+        # applies, and one line at the end says so.
+        local TLS_HAS TLS_WANT ENC_FIX=0
         TLS_HAS="$(tls_groups_in_conf)"; TLS_WANT="$(tls_groups)"
         if [ -n "$TLS_HAS" ] && [ "$TLS_HAS" != "$TLS_WANT" ] && ! nginx_takes_groups "$TLS_HAS"; then
             # The config came from a server with a newer nginx, or nginx
             # was put back to an older image: it cannot load this file.
             echo -e "  ${RED}✗${NC} The nginx config names a key exchange list ($TLS_HAS) that this server's nginx does not know:"
-            echo "     nginx cannot start with it. Run bash setup.sh (it writes the config again, with a list this nginx knows)"
+            echo "     nginx cannot start with it. The config has to be written again, with a list this nginx knows."
+            ENC_FIX=1
         elif [ "$TLS_HAS" != "$TLS_WANT" ]; then
             case "$TLS_HAS|$TLS_WANT" in
                 *"$TLS_GROUP_PQ"*"|"*) echo -e "  ${YELLOW}!${NC} HTTPS key exchange: a client without the post-quantum one is still given a 256-bit curve (X25519) where it could have P-384: the nginx config was written before that changed." ;;
                 *"|"*"$TLS_GROUP_PQ"*) echo -e "  ${YELLOW}!${NC} HTTPS key exchange is not post-quantum yet: the nginx config was written before it." ;;
                 *)                     echo -e "  ${YELLOW}!${NC} HTTPS key exchange: the nginx config was written before P-384 went first." ;;
             esac
-            echo "     Run bash setup.sh (it writes the config again), or change any nginx setting here"
+            ENC_FIX=1
         elif [ "$TLS_WANT" = "$TLS_GROUPS_BEST" ]; then
             echo -e "  ${GREEN}✓${NC} HTTPS key exchange: post-quantum ($TLS_GROUP_PQ) for browsers that offer it, P-384 for the others, a 256-bit curve only for a client that knows nothing else"
         elif [ "$TLS_WANT" = "$TLS_GROUPS_PQ_PLAIN" ]; then
@@ -2281,19 +2284,23 @@ menu_security() {
             echo -e "  ${YELLOW}!${NC} the others keep the curve they ask for first, mostly X25519: this nginx does not know the grouped list that would give them P-384"
         else
             echo -e "  ${YELLOW}!${NC} HTTPS key exchange is not post-quantum, and most clients get a 256-bit curve (X25519): this server's nginx is too old for both (it needs OpenSSL 3.5)."
-            echo "     Update nginx:  docker compose pull nginx && docker compose up -d --no-deps nginx"
-            echo "     then run bash setup.sh (it writes the config again)"
+            ENC_FIX=1
         fi
         # The key of each certificate nginx can serve. The 256-bit curves
         # are the ones the advisories of December 2026 ask to leave
         # (HARDENING.md, section 5f); certbot made P-256 keys by default
         # until its version 5.11.
-        local CK CK_LE="" CK_OWN=""
+        # Only the certificates nginx serves: one left behind by a domain
+        # that is gone protects nothing, and nothing renews it.
+        local CK CK_LE="" CK_OWN="" CK_USED
         certs_ready
+        CK_USED=" $(active_certs | cut -f2 | awk '!seen[$0]++' | xargs) "
         for CK in $(cert_lineages); do
+            case "$CK_USED" in *" live/$CK "*) ;; *) continue ;; esac
             if cert_key_is_256 "$(cert_key_of "$CK")"; then CK_LE="$CK_LE $CK"; fi
         done
         for CK in $(own_certs); do
+            case "$CK_USED" in *" own/$CK "*) ;; *) continue ;; esac
             if cert_key_is_256 "$(own_cert_key_of "$CK")"; then CK_OWN="$CK_OWN $CK"; fi
         done
         if [ -z "$CK_LE$CK_OWN" ]; then
@@ -2302,15 +2309,19 @@ menu_security() {
         if [ -n "$CK_LE" ]; then
             echo -e "  ${YELLOW}!${NC} certificate key on a 256-bit curve (P-256):$CK_LE"
             if certbot_loop_asks_p384; then
-                echo "     Each gets a P-384 key at its next renewal by itself. Now instead:  bash scripts/rekey-certs.sh"
+                echo "     Each gets a P-384 key at its next renewal by itself, or now."
             else
-                echo "     A P-384 key for each, now:  bash scripts/rekey-certs.sh"
-                echo "     The renewal loop that runs is the one of before and would renew them as P-256:  docker compose up -d certbot"
+                echo "     The renewal that runs is the one of before, and would renew them as P-256."
             fi
+            ENC_FIX=1
         fi
         if [ -n "$CK_OWN" ]; then
             echo -e "  ${YELLOW}!${NC} certificate of your own with a key on a 256-bit curve:$CK_OWN"
             echo "     Ask whoever issues it for one with a P-384 or an RSA 3072 key, then put it in (Web access, o)"
+        fi
+        if [ "$ENC_FIX" = 1 ]; then
+            echo -e "  ${CYAN}→${NC} All of the above that a script can change, in one go and with no restart of Odoo:"
+            echo "     bash scripts/encryption-update.sh   (it is update 1 of this server's setup: bash scripts/server-update.sh)"
         fi
     elif [ "$(server_access)" = proxy ]; then
         echo -e "  ${CYAN}→${NC} HTTPS key exchange and the certificate: decided by your proxy. Post-quantum when its OpenSSL is 3.5 or later (there: openssl version); P-384 before the 256-bit curves takes two lines there (HARDENING.md, section 5f)"

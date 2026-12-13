@@ -2220,6 +2220,10 @@ else
     echo -e "${YELLOW}!${NC} .env not found — creating from template..."
     # Owner only from the first byte: the passwords are written into it next.
     ( umask 077; cp .env.example .env )
+    # A server these scripts set up starts at their setup version: it has
+    # nothing from before to bring up to date (scripts/server-update.sh). A
+    # server that already had its .env keeps the number it has.
+    if [ "$MODE" = "server" ]; then set_env_key EPHEM_SETUP_VERSION "$(setup_version_scripts)"; fi
 
     if [ "$MODE" = "demo" ] || [ "$MODE" = "developer" ]; then
         AUTO_PG_PASS=$(gen_secret 12)
@@ -3493,5 +3497,14 @@ if [ "${ADDONS_UPDATED:-false}" = true ]; then
     echo -e "${RED}║    bash scripts/update-modules.sh                                ║${NC}"
     echo -e "${RED}║                                                                  ║${NC}"
     echo -e "${RED}╚══════════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+fi
+
+# ── Setup updates: what this server has not applied yet ──
+# Running setup again does not apply them (scripts/server-update.sh does).
+if [ "$MODE" = "server" ] && [ -n "$(setup_updates_pending)" ]; then
+    echo ""
+    echo -e "${YELLOW}!${NC} These scripts are at setup version $(setup_version_scripts), this server is at $(setup_version_server)."
+    echo "  To apply what lies between:  bash scripts/server-update.sh   (or bash manage.sh, u, then s)"
     echo ""
 fi

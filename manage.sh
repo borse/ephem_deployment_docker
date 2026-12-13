@@ -1824,6 +1824,44 @@ v2_owncert_notice() {
     done <<< "$text"
 }
 
+# ── The setup of this server ──────────────────
+# A git pull changes these scripts, not the server. What a server has to do
+# once to be as these scripts set one up today is a numbered update
+# (scripts/updates/; the functions are in scripts/stack-lib.sh). The scripts
+# have a setup version, the server has its own in .env, and
+# scripts/server-update.sh applies what lies between the two. Here the two
+# numbers are compared: no container is asked and nothing is fetched to
+# draw a screen.
+v2_setup_pending() { setup_updates_pending | grep -c . || true; }
+
+v2_setup_label() {  # for the option on the Update screen and the Status table
+    local n; n=$(v2_setup_pending)
+    if [ "${n:-0}" -gt 0 ]; then
+        echo "this server is at version $(setup_version_server), these scripts at $(setup_version_scripts): $n to apply"
+    else
+        echo "version $(setup_version_server), nothing to apply"
+    fi
+}
+
+v2_setup_notice() {
+    local n shown=0 num file
+    [ "$EPHEM_MODE" = server ] || return 0
+    n=$(v2_setup_pending)
+    [ "${n:-0}" -gt 0 ] || return 0
+    echo ""
+    if [ "$n" = 1 ]; then
+        echo -e "  ${YELLOW}!${NC} These scripts are at setup version $(setup_version_scripts), this server is at $(setup_version_server): one update to apply."
+    else
+        echo -e "  ${YELLOW}!${NC} These scripts are at setup version $(setup_version_scripts), this server is at $(setup_version_server): $n updates to apply."
+    fi
+    while IFS="$(printf '\t')" read -r num file; do
+        shown=$((shown + 1))
+        if [ "$shown" -gt 3 ]; then echo "     and $((n - 3)) more"; break; fi
+        echo "     $num  $(setup_update_field "$file" title | grep . || echo "${file##*/}")"
+    done < <(setup_updates_pending)
+    echo "     To apply: u (Update), then s. It says first what each one changes and what it interrupts."
+}
+
 v2_scripts_notice() {
     local behind theirs mine
     [ -d "$V2_ROOT/.git" ] || return 0
@@ -2196,6 +2234,8 @@ v2_update_server() {
         v2_opt i "App image only"
         v2_opt c "Code only: pull every repository"
         v2_opt m "Modules only: choose them per database"
+        v2_head "This server's setup"
+        v2_opt s "Setup updates ($(v2_setup_label))"
         v2_nav
         v2_prompt
         case "$V2_ANS" in
@@ -2205,6 +2245,7 @@ v2_update_server() {
             i|I)    v2_do menu_update_app ;;
             c|C)    v2_do v2_pull_parent ;;
             m|M)    v2_do bash scripts/update-modules.sh ;;
+            s|S)    v2_do bash scripts/server-update.sh ;;
             *)      v2_bad ;;
         esac
     done
@@ -2279,6 +2320,11 @@ v2_status_body() {
             *)      v2_t_add "Access" "nginx on this server" ;;
         esac
         v2_t_add "App image" "borrs/ephem:$(env_get EPHEM_IMAGE_TAG | grep . || echo 'latest (not pinned)'), $(running_image_text)"
+        if [ "$(v2_setup_pending)" -gt 0 ]; then
+            v2_t_add "Setup" "$YELLOW${V2_CS}$(v2_setup_label). Update (u), then s"
+        else
+            v2_t_add "Setup" "$(v2_setup_label)"
+        fi
         if office_converter_on; then
             v2_t_add "Office image" "borrs/ephem-office:$(env_get EPHEM_OFFICE_TAG | grep . || env_get EPHEM_IMAGE_TAG | grep . || echo latest)"
         else
@@ -2469,6 +2515,7 @@ v2_home() {
         v2_scripts_notice
         v2_dbcert_notice
         v2_owncert_notice
+        v2_setup_notice
         v2_home_options
         v2_prompt
         [ -n "$V2_ANS" ] || continue
