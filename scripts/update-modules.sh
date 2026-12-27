@@ -1220,7 +1220,14 @@ else
 fi
 
 if [ ${#DATABASES[@]} -eq 0 ]; then
-    echo -e "${RED}✗${NC} No databases found."
+    # None, or no answer? list_dbs hides what the database said: ask again.
+    if WHY=$(db_exec psql -U "$DB_USER" -d postgres -t -A -c "SELECT 1" </dev/null 2>&1); then
+        echo -e "${RED}✗${NC} No databases found: the database server answers, and has none of ePHEM's."
+    else
+        echo -e "${RED}✗${NC} The database server gave no answer ($(db_state)), so nothing was updated:"
+        printf '%s\n' "$WHY" | tail -n 5 | sed 's/^/     /'
+        db_external || echo "  Look at:  docker compose ps -a   and   docker compose logs --tail 40 db"
+    fi
     exit 1
 fi
 
