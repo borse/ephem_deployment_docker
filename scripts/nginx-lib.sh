@@ -102,7 +102,28 @@ _env_val() { grep "^$1=" "$EPHEM_ROOT/.env" 2>/dev/null | cut -d'=' -f2- | xargs
 # script and puts CR line endings on everything it prints.
 #
 # The certbot image's entrypoint is the renew loop — clear it to run the CLI.
-certbot_cli() { dc run --rm -T --entrypoint "" certbot certbot "$@" </dev/null; }
+#
+# Only one certbot works on the store at a time; a second one stops at once
+# with "Another instance of Certbot is already running". The other one is the
+# renewal loop: it renews when its container starts and every 12 hours, and
+# with a certificate due it first waits up to eight minutes, holding the
+# lock. So a run that meets it waits for it, CERTBOT_WAIT seconds at most,
+# and says so on the terminal (the callers capture the output).
+CERTBOT_BUSY="Another instance of Certbot is already running"
+certbot_cli() {
+    local out rc waited=0
+    while :; do
+        rc=0
+        out="$(dc run --rm -T --entrypoint "" certbot certbot "$@" </dev/null 2>&1)" || rc=$?
+        if [ "$rc" -eq 0 ] || [[ "$out" != *"$CERTBOT_BUSY"* ]] || [ "$waited" -ge "${CERTBOT_WAIT:-900}" ]; then break; fi
+        if [ "$waited" -eq 0 ]; then
+            { echo "     The automatic renewal is at work: waiting for it to finish (a few minutes, 15 at most)..." >/dev/tty; } 2>/dev/null || true
+        fi
+        sleep 10; waited=$((waited + 10))
+    done
+    printf '%s\n' "$out"
+    return "$rc"
+}
 # ...and it carries an openssl binary, which nginx:alpine does not.
 certbot_sh()  { dc run --rm -T --entrypoint sh certbot -c "$1" </dev/null; }
 

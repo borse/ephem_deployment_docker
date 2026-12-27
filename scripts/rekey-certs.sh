@@ -126,8 +126,9 @@ fi
 
 echo ""
 echo -e "${BOLD}A new certificate with a $CERT_KEY_TEXT key for:${NC} ${TODO[*]}"
-DONE=(); FAILED=()
+DONE=(); FAILED=(); BUSY=0
 for lin in "${TODO[@]}"; do
+    if [ "$BUSY" = 1 ]; then FAILED+=("$lin"); continue; fi
     echo ""
     echo -e "  ${CYAN}→${NC} certbot renew --cert-name $lin --force-renewal  (key: $CERT_KEY_TEXT, was $(cert_key_text "$(cert_key_of "$lin")"))"
     if OUT="$(rekey_cert "$lin" 2>&1)"; then
@@ -136,6 +137,9 @@ for lin in "${TODO[@]}"; do
         printf '%s\n' "$OUT" | tail -n 12 | sed 's/^/     /'
         echo -e "  ${RED}✗${NC} $lin: no new certificate. The one it has is untouched and still served."
         FAILED+=("$lin")
+        # It was waited for already (certbot_cli): the next ones would wait
+        # as long, each of them, for the same answer.
+        if [[ "$OUT" == *"$CERTBOT_BUSY"* ]]; then BUSY=1; fi
     fi
 done
 
@@ -163,6 +167,11 @@ fi
 if [ ${#FAILED[@]} -gt 0 ]; then
     echo ""
     echo -e "${RED}✗${NC} Not changed: ${FAILED[*]}"
+    if [ "$BUSY" = 1 ]; then
+        echo "  Another certbot is still at work, so the rest was not tried. Run this"
+        echo "  again later. Whether one is running: docker top ephem-certbot"
+        exit 1
+    fi
     echo "  Each of them changes at its next renewal all the same, when the reason"
     echo "  is gone (often: the domain no longer points here, or Let's Encrypt's"
     echo "  weekly limit). The renewal log: docker compose logs certbot"

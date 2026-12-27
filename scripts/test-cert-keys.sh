@@ -173,6 +173,26 @@ is "--all moves the RSA certificate to P-384 too" "$(key rsa.example.org)" secp3
 dc run --rm -T --entrypoint "" certbot certbot renew --quiet --force-renewal $NOW </dev/null >/dev/null 2>&1
 is "and its later renewals keep P-384" "$(key rsa.example.org)" secp384r1
 
+echo; echo "While another certbot is at work (the renewal loop, with a certificate due)"
+hold_lock() {  # hold_lock SECONDS: certbot's own lock on the store, held in the background
+    dc run --rm -T --entrypoint python3 certbot -c "
+import time
+from certbot import util
+util.lock_dir_until_exit('/etc/letsencrypt')
+print('held', flush=True)
+time.sleep($1)" </dev/null > "$T/lock.out" 2>&1 &
+    LOCK_PID=$!
+    for _ in $(seq 1 60); do grep -q held "$T/lock.out" && return 0; sleep 0.5; done
+    bad "the lock could not be taken: $(tail -n 2 "$T/lock.out" | tr '\n' '|')"
+}
+hold_lock 25
+out="$(CERTBOT_WAIT=0 bash "$T/scripts/rekey-certs.sh" two.example.org three.example.org 2>&1)"; rc=$?
+[ $rc -eq 1 ] && printf '%s\n' "$out" | grep -q 'Another certbot is still at work' && ok "not waiting: fails, and says why" || bad "a held lock: rc $rc: $(printf '%s' "$out" | tail -n 4 | tr '\n' '|')"
+is "the second certificate is not tried for the same answer" "$(printf '%s\n' "$out" | grep -c 'certbot renew --cert-name')" 1
+out="$(bash "$T/scripts/rekey-certs.sh" two.example.org 2>&1)"; rc=$?
+[ $rc -eq 0 ] && ok "waiting: the certificate is renewed once the other one is done" || bad "waiting for the lock: rc $rc: $(printf '%s' "$out" | tail -n 4 | tr '\n' '|')"
+wait "$LOCK_PID" 2>/dev/null
+
 echo; echo "The renewal loop that runs (what the Security check asks)"
 certbot_loop_asks_p384 && bad "no renewal container, and it is taken to ask for P-384" || ok "no renewal container: not taken to ask for P-384"
 # The service as a server has it: first with the line of before, then with

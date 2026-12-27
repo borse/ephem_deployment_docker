@@ -253,7 +253,14 @@ if [ "$(tls_groups_in_conf)" != "$(tls_groups)" ]; then
     fi
 fi
 
-# ── 3. The renewal of certificates ────────────
+# ── 3. The certificates ───────────────────────
+# Before the renewal container is started again: it renews as soon as it
+# starts, and only one certbot can work at a time.
+if [ ${#CERTS[@]} -gt 0 ]; then
+    bash "$SCRIPT_DIR/scripts/rekey-certs.sh" "${CERTS[@]}" || FAILED=1
+fi
+
+# ── 4. The renewal of certificates ────────────
 if [ "$LOOP" = 1 ]; then
     echo ""
     echo -e "${BOLD}The renewal of certificates${NC}"
@@ -265,11 +272,6 @@ if [ "$LOOP" = 1 ]; then
         echo -e "  ${RED}✗${NC} The certbot container still runs the command of before (docker compose ps; docker compose logs certbot)."
         FAILED=1
     fi
-fi
-
-# ── 4. The certificates ───────────────────────
-if [ ${#CERTS[@]} -gt 0 ]; then
-    bash "$SCRIPT_DIR/scripts/rekey-certs.sh" "${CERTS[@]}" || FAILED=1
 fi
 
 # ── What is left ──────────────────────────────
