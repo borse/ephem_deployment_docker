@@ -70,8 +70,12 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 LOG_DIR="$SCRIPT_DIR/logs"
-mkdir -p "$LOG_DIR"
-LOG_FILE="$LOG_DIR/update_${TIMESTAMP}.log"
+# A folder per run: report.txt (the plan, and what the end of the run shows),
+# DATABASE.log (Odoo's log of each database) and, for a database with errors
+# only, DATABASE.errors.log (those errors alone, with their tracebacks).
+RUN_DIR="$LOG_DIR/update_${TIMESTAMP}"
+LOG_FILE="$RUN_DIR/report.txt"
+DB_LOG=""               # the log of the database being updated
 
 # Mode, compose files and the Odoo to act on: scripts/stack-lib.sh
 EPHEM_ROOT="$SCRIPT_DIR"
@@ -293,21 +297,21 @@ odoo_pause() {
     fi
 }
 
-odoo_resume() {
+odoo_resume() {  # 1 when Odoo did not come back
+    local up=true
     echo ""
     if [ "$ODOO_STOPPED" = true ]; then
         echo "Starting $ODOO_SVC again..."
-        svc_start "$ODOO_SVC" >/dev/null 2>&1 || svc_start "$ODOO_SVC"
+        svc_start "$ODOO_SVC" >/dev/null 2>&1 || svc_start "$ODOO_SVC" || up=false
         ODOO_STOPPED=false
     elif [ "$EPHEM_MODE" != server ]; then
         echo "$ODOO_SVC was not running before; leaving it stopped."
         echo "  Start it:  bash scripts/dev-logs.sh ${EPHEM_INSTANCE:-}"
     else
         echo "Restarting Odoo..."
-        svc_restart "$ODOO_SVC"
+        svc_restart "$ODOO_SVC" || up=false
     fi
-    echo -e "${GREEN}✓${NC} Done."
-    echo ""
+    [ "$up" = true ]
 }
 
 # The run ended before odoo_resume (an error under set -e, Ctrl+C): never
@@ -322,6 +326,7 @@ odoo_safety_start() {
 
 exit_cleanup() {
     par_stop_jobs
+    if [ -n "$PAR_DIR" ]; then rm -rf "$PAR_DIR"; PAR_DIR=""; fi
     progress_teardown
     odoo_safety_start
 }
@@ -405,7 +410,7 @@ run_batch_update() {
     "${RUNNER[@]}" \
         sh -c "if [ -n \"\${PGPASSWORD:-}\" ]; then set --; else set -- --db_password \"\$PASSWORD\"; fi; exec odoo $ODOO_FLAGS -d $DB --db_host \$HOST --db_port \$PORT --db_user \$USER \"\$@\" --stop-after-init --no-http" \
         </dev/null 2>&1 | \
-        tee -a "$LOG_FILE" | \
+        tee -a "$DB_LOG" | \
         filter_output
 
     # Check exit code from the pipe
@@ -750,88 +755,209 @@ progress_ticker() {
     done
 }
 
-# ── What went wrong, per database ────────────
-# Odoo ends with an error code only when the database could not be loaded.
-# It can also log errors and end normally (modules left "to upgrade", for
-# one), so the log of every database is read, not only its exit code.
-declare -A DB_REASON=()     # database -> why it is in the list at the end
-FAILED_DBS=()               # the update did not go through
-LOGGED_DBS=()               # it went through, with errors in the log
+# ── The report ───────────────────────────────
+# Whether the update went through is Odoo's exit code: it is an error only
+# when the database could not be loaded. Odoo also logs errors and goes on:
+# the update is a success then, and the report notes them. The one thing that
+# can be missing after a success is a module left "to upgrade" or "to
+# install", so each database is asked.
+declare -A DB_RESULT=()     # database -> errors (failed), logged (updated, with something to note), ok, skipped
+declare -A DB_WAITING=()    # database -> modules that were not updated, after a success
+declare -A DB_SECS=() DB_COUNT=() DB_ERRS=() DB_MODULE=() DB_WHY=() DB_WHERE=()
 
-# The log on stdin → "COUNT<tab>REASON". Colour codes out first (the
-# developer instances colour their log). Left out: a line some modules cause
-# on every start, and the two lines Odoo prints after any failure, which do
-# not say why. A failure's reason is its last exception, else its first error.
-log_reason() {  # log_reason ok|errors
-    sed 's/\x1b\[[0-9;]*m//g' | awk -v res="$1" '
-        / (ERROR|CRITICAL) / {
-            tb = 0
-            if (/Importing test framework, avoid importing/) next
-            if (/Failed to load registry|Failed to initialize database/) next
-            n++
-            if (first == "") { first = $0; sub(/^.* (ERROR|CRITICAL) [^ ]+ /, "", first) }
+no_colour() { sed 's/\x1b\[[0-9;]*m//g'; }
+
+# A database's log on stdin → "ERRORS|MODULES|MODULE|WHY|WHERE" (split by
+# \037): how many errors, how many modules were updated, the module it stopped
+# in, the cause, and the file being read. Left out of the errors: a line some
+# modules cause on every start, and the two lines Odoo prints after any
+# failure, which do not say why. The cause of a failure is the first exception
+# of its last chain (the ones after it only say where), else the first error.
+log_facts() {  # log_facts ok|errors
+    awk -v res="$1" '
+        function short(t) { gsub(/\/mnt\/extra-addons\//, "", t); return substr(t, 1, 300) }
+        /^[0-9]+-[0-9]+-[0-9]+ [0-9:,]+ / {
+            tb = 0; after = 0; chain = 0
+            if (/ INFO .*: Loading module [^ ]+ \(/) {
+                mods++; cur = $0; sub(/^.*: Loading module /, "", cur); sub(/ .*$/, "", cur)
+            } else if (/: Module [^ ]+ loaded in /) cur = ""
+            if (/ (ERROR|CRITICAL) / && !/Importing test framework, avoid importing/ \
+                && !/Failed to load registry|Failed to initialize database/) {
+                n++
+                if (first == "") { first = $0; sub(/^.* (ERROR|CRITICAL) [^ ]+ [^ ]+: /, "", first) }
+            } else if (/ (ERROR|CRITICAL) /) last = $0
             next
         }
-        /^Traceback \(most recent call last\)/ { tb = 1; next }
-        tb && /^[^ \t]/ { exc = $0; tb = 0 }
-        /[^ \t]/ && !/ (INFO|DEBUG|WARNING) / { last = $0 }
+        /^(The above exception was the direct cause|During handling of the above exception)/ { chain = 1; next }
+        /^Traceback \(most recent call last\)/ { if (!chain) k = 0; tb = 1; after = 0; chain = 0; next }
+        tb && /^[^ \t]/ { exc[++k] = $0; extra[k] = ""; tb = 0; after = 1; next }
+        after && /^Error while parsing or validating/ { next }
+        after && /[^ \t]/ {
+            if (/^DETAIL:/ || (exc[k] ~ /while parsing [^ ]+:[0-9]+$/ && !/^</)) extra[k] = $0
+            after = 0
+        }
+        /[^ \t]/ && !/^(Modules|Install too): / { last = $0 }   # not the header par_job writes
         END {
-            why = (res != "ok" && exc != "") ? exc : first
-            if (why == "" && res != "ok") why = (last != "") ? last : "no error line in the log, it ended early"
-            printf "%d\t%s\n", n, substr(why, 1, 220)
+            where = ""
+            if (res == "ok") { why = first; cur = "" }
+            else if (k > 0) {
+                why = exc[1]
+                for (i = 1; i <= k; i++) if (match(exc[i], /while parsing [^ ,]+/)) where = substr(exc[i], RSTART + 14, RLENGTH - 14)
+                if (extra[1] != "") why = (exc[1] ~ /while parsing/) ? extra[1] : why "  " extra[1]
+            }
+            else if (first != "") why = first
+            else why = (last != "") ? last : "no error line in the log, it ended early"
+            printf "%d\037%d\037%s\037%s\037%s\n", n, mods, cur, short(why), short(where)
         }'
 }
 
-note_result() {  # note_result DB ok|errors  (its log on stdin); fills the lists
-    local db=$1 res=$2 n why
-    IFS=$'\t' read -r n why < <(log_reason "$res") || true
-    if [ "$res" != ok ]; then
-        FAILED_DBS+=("$db"); DB_REASON[$db]="$why"
-    elif [ "${n:-0}" -gt 0 ]; then
-        LOGGED_DBS+=("$db"); DB_REASON[$db]="$why"
-        if [ "$n" -gt 1 ]; then DB_REASON[$db]="$why (and $((n-1)) more)"; fi
-    fi
+# The errors of a log alone, each with its traceback. Odoo prints a failure's
+# traceback twice, under "Failed to load registry" and under "Failed to
+# initialize database": the second is kept.
+log_errors() {
+    awk '/^[0-9]+-[0-9]+-[0-9]+ [0-9:,]+ / {
+             on = / (ERROR|CRITICAL) / && !/Importing test framework, avoid importing|Failed to load registry/
+             if (on && n++) print "" }
+         on'
 }
 
-# The end of the run: every database with errors, one per line, with the
-# reason. On the screen and at the end of the log.
-print_summary() {
+# DB.errors.log, when there is something to put in it. A failure without any
+# error line (Odoo was killed, the container did not start): how it ended.
+write_errors() {  # write_errors DB ok|errors
+    local log="$RUN_DIR/$1.log" out="$RUN_DIR/$1.errors.log"
+    log_errors < "$log" > "$out"
+    if [ ! -s "$out" ] && [ "$2" = errors ]; then
+        { echo "No error line in the log. Its last lines:"; echo ""; tail -n 30 "$log"; } > "$out"
+    fi
+    if [ ! -s "$out" ]; then rm -f "$out"; fi
+}
+
+note_result() {  # note_result DB ok|errors|skipped SECONDS: reads its log
+    local db=$1 res=$2 log="$RUN_DIR/$1.log" n=0 mods=0 cur="" why="" where=""
+    if [ "$res" != skipped ]; then
+        # Colours out (the developer instances colour their log): the file can
+        # then be searched, for " ERROR " say.
+        if [ -f "$log" ]; then no_colour < "$log" > "$log.tmp" && mv "$log.tmp" "$log"; else : > "$log"; fi
+        write_errors "$db" "$res"
+        IFS=$'\037' read -r n mods cur why where < <(log_facts "$res" < "$log") || true
+        if [ "$res" = ok ]; then
+            DB_WAITING[$db]=$(db_sql "$db" "SELECT string_agg(name, ', ' ORDER BY name) FROM ir_module_module WHERE state IN ('to upgrade', 'to install', 'to remove')")
+            if [ "${n:-0}" -gt 0 ] || [ -n "${DB_WAITING[$db]}" ]; then res=logged; fi
+        fi
+    fi
+    DB_RESULT[$db]=$res; DB_SECS[$db]=$3; DB_ERRS[$db]=$n; DB_COUNT[$db]=$mods
+    DB_MODULE[$db]=$cur; DB_WHY[$db]=$why; DB_WHERE[$db]=$where
+}
+
+dbs_with() {  # dbs_with RESULT → the databases of this run with it, one per line
     local db
-    {
+    for db in "${RUN_DBS[@]}"; do
+        if [ "${DB_RESULT[$db]:-errors}" = "$1" ]; then echo "$db"; fi
+    done
+}
+
+rerun_command() {  # rerun_command DB: the update again, on this failed database alone
+    local cmd="bash scripts/update-modules.sh --auto"
+    if [ "$EPHEM_MODE" = dev-multi ]; then cmd="$cmd --instance ${EPHEM_INSTANCE:-}"; fi
+    # A failed one has no record of this update: what changed is still to do.
+    cmd="$cmd --changed"
+    if [ -n "$INSTALL_TOO" ]; then cmd="$cmd --install-too $INSTALL_TOO"; fi
+    echo "$cmd --db $1"
+}
+
+report() {
+    local res db w=8 mark label colour time count
+    local -a list=()
+    local -A n=()
+    for res in errors logged ok skipped; do
+        mapfile -t list < <(dbs_with "$res"); n[$res]=${#list[@]}
+    done
+    for db in "${RUN_DBS[@]}"; do if [ ${#db} -gt "$w" ]; then w=${#db}; fi; done
+
+    echo ""
+    echo "========================================="
+    if [ "${n[errors]}" -gt 0 ]; then echo -e "${RED}✗ The update failed on ${n[errors]} of ${#RUN_DBS[@]} database(s)${NC}  (total $(fmt_dur "$RUN_SECONDS"))"
+    else echo -e "${GREEN}✓ The update was successful on every database${NC}  (total $(fmt_dur "$RUN_SECONDS"))"; fi
+    echo ""
+    printf "  ${BOLD}  %-${w}s  %-17s  %8s  %s${NC}\n" Database Result Time "Modules updated"
+    for res in errors logged ok skipped; do
+        case $res in
+            errors)  mark="✗"; colour=$RED;    label="failed" ;;
+            logged)  mark="✓"; colour=$GREEN;  label="updated, see note" ;;
+            ok)      mark="✓"; colour=$GREEN;  label="updated" ;;
+            skipped) mark="-"; colour="";      label="nothing changed" ;;
+        esac
+        while IFS= read -r db; do
+            [ -n "$db" ] || continue
+            time="-"; count="-"
+            if [ "$res" != skipped ]; then time=$(fmt_dur "${DB_SECS[$db]:-0}"); count=${DB_COUNT[$db]:-0}; fi
+            printf "  ${colour}%s${NC} %-${w}s  ${colour}%-17s${NC}  %8s  %s\n" "$mark" "$db" "$label" "$time" "$count"
+        done < <(dbs_with "$res")
+    done
+    if [ "${n[errors]}" -gt 0 ]; then
         echo ""
-        echo "========================================="
-        if [ ${#FAILED_DBS[@]} -gt 0 ]; then
-            echo -e "${RED}✗ Update finished with errors${NC} in $(fmt_dur "$RUN_SECONDS")"
+        echo -e "  ${BOLD}What went wrong${NC}"
+        while IFS= read -r db; do
+            [ -n "$db" ] || continue
             echo ""
-            echo -e "${RED}  Failed, the update did not go through: ${#FAILED_DBS[@]} of ${#RUN_DBS[@]} database(s)${NC}"
-            for db in "${FAILED_DBS[@]}"; do
-                echo -e "    ${RED}✗${NC} ${BOLD}$db${NC}"
-                printf '        %s\n' "${DB_REASON[$db]}"
-            done
-        else
-            echo -e "${GREEN}✓ Update complete${NC} in $(fmt_dur "$RUN_SECONDS")"
-        fi
-        if [ ${#LOGGED_DBS[@]} -gt 0 ]; then
-            echo ""
-            echo -e "${YELLOW}  Updated, but with errors in the log: ${#LOGGED_DBS[@]} of ${#RUN_DBS[@]} database(s)${NC}"
-            for db in "${LOGGED_DBS[@]}"; do
-                echo -e "    ${YELLOW}!${NC} ${BOLD}$db${NC}"
-                printf '        %s\n' "${DB_REASON[$db]}"
-            done
-        fi
+            echo -e "  ${RED}✗ $db${NC}"
+            printf '      Error:   %s\n' "${DB_WHY[$db]}"
+            if [ -n "${DB_MODULE[$db]}" ]; then printf '      Module:  %s\n' "${DB_MODULE[$db]}"; fi
+            if [ -n "${DB_WHERE[$db]}" ]; then printf '      File:    %s\n' "${DB_WHERE[$db]}"; fi
+            printf '      Errors:  %s\n' "${RUN_DIR#"$SCRIPT_DIR"/}/$db.errors.log"
+            if [ "${SPECIFIC_ACTION:-update}" = update ]; then printf '      Again:   %s\n' "$(rerun_command "$db")"; fi
+        done < <(dbs_with errors)
+    fi
+    if [ "${n[logged]}" -gt 0 ]; then
         echo ""
-        echo -e "Full log: ${CYAN}$LOG_FILE${NC}"
-        echo "========================================="
-    } | tee >(sed 's/\x1b\[[0-9;]*m//g' >> "$LOG_FILE")
+        echo -e "  ${BOLD}Notes${NC} (the update went through on these)"
+        while IFS= read -r db; do
+            [ -n "$db" ] || continue
+            echo ""
+            echo "  $db"
+            if [ -n "${DB_WAITING[$db]:-}" ]; then
+                echo -e "      ${YELLOW}Not updated, still waiting:${NC} ${DB_WAITING[$db]} (is the code there?)"
+            fi
+            if [ "${DB_ERRS[$db]:-0}" -gt 0 ]; then
+                printf '      Odoo logged %s error(s) and went on. The first: %s\n' "${DB_ERRS[$db]}" "${DB_WHY[$db]}"
+                printf '      Errors:  %s\n' "${RUN_DIR#"$SCRIPT_DIR"/}/$db.errors.log"
+            fi
+        done < <(dbs_with logged)
+    fi
+    echo ""
+    echo -e "  Report, logs and errors per database: ${CYAN}$RUN_DIR/${NC}"
+    echo "========================================="
+}
+
+# The report goes to its file first, then Odoo comes back, then the report is
+# shown: the last thing on the screen, whatever the restart prints.
+finish_run() {  # 1 when Odoo did not come back
+    local text up=true
+    text=$(report)
+    no_colour <<< "$text" >> "$LOG_FILE"
+    odoo_resume || up=false
+    printf '%s\n' "$text"
+    if [ "$up" != true ]; then
+        echo -e "${RED}✗ $ODOO_SVC did not start again: see the messages above the report.${NC}"
+        return 1
+    fi
+    echo ""
+}
+
+# Logs of runs older than a week are compressed (to about a twentieth), never
+# deleted. zless and zgrep read them.
+compress_old_logs() {
+    find "$LOG_DIR" -maxdepth 2 -type f -path "$LOG_DIR/update_*" -name '*.log' -mtime +7 \
+        -exec gzip -q {} + 2>/dev/null </dev/null || true
 }
 
 # ── Several databases at once ────────────────
 # One background copy of this shell per database, at most effective_jobs at
-# a time. Each writes into PAR_DIR: <db>.log (its Odoo log), <db>.state (the
-# module Odoo is on, for the bar), <db>.start, and, as its very last act,
-# <db>.result ("ok SECONDS" or "errors SECONDS"). The main shell starts the
-# next database as one ends, prints a line per database as it finishes, and
-# joins the logs into LOG_FILE in database order at the end.
+# a time. Each writes its Odoo log to RUN_DIR/<db>.log, and into PAR_DIR (gone when
+# the run ends): <db>.state (the module Odoo is on, for the bar), <db>.start,
+# and, as its very last act, <db>.result ("ok SECONDS" or "errors SECONDS").
+# The main shell starts the next database as one ends, and prints a line per
+# database as it finishes.
 PAR_DIR=""
 declare -A PAR_PIDS=()      # pid -> database, while it runs
 PAR_DONE_SUM=0              # seconds of the databases finished so far
@@ -842,13 +968,13 @@ par_job() {  # par_job DB MODULE...  (runs in the background)
     local start ok=true
     start=$(date +%s)
     echo "$start" > "$PAR_DIR/$db.start"
-    LOG_FILE="$PAR_DIR/$db.log"
+    DB_LOG="$RUN_DIR/$db.log"
     PROGRESS_STATE="$PAR_DIR/$db.state"
     : > "$PROGRESS_STATE"
     {
         echo "Modules: $(IFS=,; echo "${*:-(none)}")"
         if [ -n "$INSTALL_TOO" ]; then echo "Install too: $INSTALL_TOO (same run)"; fi
-    } > "$LOG_FILE"
+    } > "$DB_LOG"
     # The log gets everything (run_batch_update tees it); the screen nothing.
     run_batch_update "$db" "$@" >/dev/null 2>&1 || ok=false
     if [ "$ok" = true ]; then record_state "$db" "$@" ${INSTALL_TOO//,/ }; fi
@@ -875,6 +1001,7 @@ par_report() {  # par_report DB TOTAL JOBS: one line for a finished database
     local db=$1 total=$2 jobs=$3 res=errors dur=0 s tail=""
     if [ -f "$PAR_DIR/$db.result" ]; then read -r res dur < "$PAR_DIR/$db.result"
     elif [ -f "$PAR_DIR/$db.start" ]; then read -r s < "$PAR_DIR/$db.start"; dur=$(( $(date +%s) - s )); fi
+    note_result "$db" "$res" "$dur"
     PAR_DONE_N=$((PAR_DONE_N+1)); PAR_DONE_SUM=$((PAR_DONE_SUM+dur))
     local left_n=$((total-PAR_DONE_N)) avg=$((PAR_DONE_SUM/PAR_DONE_N))
     tail="$PAR_DONE_N/$total done"
@@ -883,13 +1010,8 @@ par_report() {  # par_report DB TOTAL JOBS: one line for a finished database
         echo -e "  ${GREEN}✓${NC} $db completed in $(fmt_dur "$dur")  ·  $tail"
     else
         echo -e "  ${RED}✗ $db had errors after $(fmt_dur "$dur")${NC}  ·  $tail"
-        # Its first errors and how it ended (the full log names the database).
-        { sed 's/\x1b\[[0-9;]*m//g' "$PAR_DIR/$db.log" 2>/dev/null \
-              | awk '/ (ERROR|CRITICAL) / && n < 3 {print; n++}' || true
-          tail -n 6 "$PAR_DIR/$db.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' || true; } \
-            | awk '!seen[$0]++' | cut -c1-240 | sed 's/^/      /'
+        echo "      ${DB_WHY[$db]}"
     fi
-    note_result "$db" "$res" < <(cat "$PAR_DIR/$db.log" 2>/dev/null)
 }
 
 # The bottom row while several run: done so far, then each running database
@@ -945,8 +1067,8 @@ run_databases_parallel() {  # same arguments and results as run_databases
     local -a queue=() skipped=() mods=()
     jobs=$(effective_jobs)
     run_start=$(date +%s)
-    FAILED_DBS=(); LOGGED_DBS=(); PAR_DONE_SUM=0; PAR_DONE_N=0
-    PAR_DIR="$LOG_DIR/update_${TIMESTAMP}.parts"
+    PAR_DONE_SUM=0; PAR_DONE_N=0
+    PAR_DIR="$RUN_DIR/.running"
     mkdir -p "$PAR_DIR"
     compute_fingerprints    # once, here, rather than in every copy
 
@@ -954,7 +1076,7 @@ run_databases_parallel() {  # same arguments and results as run_databases
         mods=("$@")
         if [ -n "${DB_MODULES[$DB]+x}" ]; then read -ra mods <<< "${DB_MODULES[$DB]}"; fi
         if [ ${#mods[@]} -eq 0 ] && [ -z "$INSTALL_TOO" ]; then
-            echo "skipped 0" > "$PAR_DIR/$DB.result"
+            note_result "$DB" skipped 0
             skipped+=("$DB")
         else
             queue+=("$DB")
@@ -969,7 +1091,7 @@ run_databases_parallel() {  # same arguments and results as run_databases
     if [ "$total" -gt 0 ]; then
         if [ "$jobs" -gt "$total" ]; then jobs=$total; fi
         echo -e "  ${BOLD}Updating $total database(s), $jobs at a time.${NC} The Odoo log of each, while it runs:"
-        echo -e "  ${CYAN}$PAR_DIR/<database>.log${NC}"
+        echo -e "  ${CYAN}$RUN_DIR/<database>.log${NC}"
         echo ""
     fi
 
@@ -1001,25 +1123,13 @@ run_databases_parallel() {  # same arguments and results as run_databases
     done
 
     progress_teardown
-    # One log, in database order, as a run one at a time writes it.
-    local res dur
-    for DB in "${RUN_DBS[@]}"; do
-        res=errors; dur=0
-        if [ -f "$PAR_DIR/$DB.result" ]; then read -r res dur < "$PAR_DIR/$DB.result"; fi
-        if [ "$res" = skipped ]; then
-            echo "--- $DB: nothing changed, skipped ---" >> "$LOG_FILE"
-        else
-            { echo "--- $DB ---"; cat "$PAR_DIR/$DB.log" 2>/dev/null || true
-              echo "--- $DB: $res in $(fmt_dur "$dur") ---"; } >> "$LOG_FILE"
-        fi
-    done
     rm -rf "$PAR_DIR"
     PAR_DIR=""
     RUN_SECONDS=$(( $(date +%s) - run_start ))
 }
 
 # ── Run the update on every database in RUN_DBS ──
-# Args: the modules. Fills FAILED_DBS; prints the time each database took
+# Args: the modules. Fills what the report says (note_result); prints the time each database took
 # and the time left. Several databases: run_databases_parallel.
 run_databases() {
     N_DBS=${#RUN_DBS[@]}
@@ -1029,7 +1139,6 @@ run_databases() {
     fi
     local total=${#RUN_DBS[@]} idx=0 run_start db_start dur done_sum=0 done_n=0
     run_start=$(date +%s)
-    FAILED_DBS=(); LOGGED_DBS=()
     progress_setup
 
     for DB in "${RUN_DBS[@]}"; do
@@ -1040,7 +1149,7 @@ run_databases() {
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo ""
 
-        echo "--- $DB ---" >> "$LOG_FILE"
+        DB_LOG="$RUN_DIR/$DB.log"
         db_start=$(date +%s)
         if [ "$PROGRESS_ON" = true ]; then
             : > "$PROGRESS_STATE"
@@ -1055,12 +1164,11 @@ run_databases() {
         if [ ${#mods[@]} -eq 0 ] && [ -z "$INSTALL_TOO" ]; then
             progress_stop_ticker
             echo "  Nothing changed since its last update: skipped."
-            echo "--- $DB: nothing changed, skipped ---" >> "$LOG_FILE"
+            note_result "$DB" skipped 0
             continue
         fi
 
-        local ok=true log_from
-        log_from=$(wc -c < "$LOG_FILE")     # where this database's log starts
+        local ok=true
         run_batch_update "$DB" "${mods[@]}" || ok=false
         progress_stop_ticker
         [ "$ok" = true ] && record_state "$DB" "${mods[@]}" ${INSTALL_TOO//,/ }
@@ -1075,10 +1183,9 @@ run_databases() {
         if [ "$ok" = true ]; then
             echo -e "  ${GREEN}✓ $DB completed in $(fmt_dur $dur)${NC}$tail"
         else
-            echo -e "  ${RED}✗ $DB had errors after $(fmt_dur $dur) (check log)${NC}$tail"
+            echo -e "  ${RED}✗ $DB had errors after $(fmt_dur $dur)${NC}$tail"
         fi
-        note_result "$DB" "$([ "$ok" = true ] && echo ok || echo errors)" < <(tail -c "+$((log_from+1))" "$LOG_FILE")
-        echo "--- $DB: $([ "$ok" = true ] && echo ok || echo errors) in $(fmt_dur $dur) ---" >> "$LOG_FILE"
+        note_result "$DB" "$([ "$ok" = true ] && echo ok || echo errors)" "$dur"
     done
 
     progress_teardown
@@ -1091,7 +1198,7 @@ echo "========================================="
 echo "  ePHEM — Module Update"
 echo "========================================="
 echo ""
-echo -e "Log file: ${CYAN}$LOG_FILE${NC}"
+echo -e "Logs:     ${CYAN}$RUN_DIR/${NC}"
 echo -e "Mode:     $(ephem_mode_label)"
 if [ "$EPHEM_MODE" = dev-multi ]; then
     echo -e "Instance: ${BOLD}$EPHEM_INSTANCE${NC}  (code: $ADDONS_NAME/, service: $ODOO_SVC)"
@@ -1116,6 +1223,9 @@ if [ ${#DATABASES[@]} -eq 0 ]; then
     echo -e "${RED}✗${NC} No databases found."
     exit 1
 fi
+
+mkdir -p "$RUN_DIR"
+compress_old_logs
 
 ACTION="${SPECIFIC_ACTION:-update}"
 
@@ -1142,8 +1252,7 @@ if [ "$AUTO_MODE" = true ]; then
     RUN_DBS=("${DATABASES[@]}")
     run_databases "${MODULES[@]}"
 
-    print_summary
-    odoo_resume
+    finish_run
     exit 0
 fi
 
@@ -1284,6 +1393,7 @@ read -p "Proceed? (y/n) " -n 1 -r
 echo ""
 
 if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+    rm -rf "$RUN_DIR"       # only the plan is in it
     echo "Cancelled."
     exit 0
 fi
@@ -1301,5 +1411,4 @@ else
 fi
 
 # Summary
-print_summary
-odoo_resume
+finish_run

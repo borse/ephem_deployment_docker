@@ -1346,6 +1346,8 @@ Or for a specific database:
 bash scripts/update-modules.sh --auto --db your-database-name
 ```
 
+The run ends with a report that says whether the update was successful: the result, time and number of modules of every database, and for each one that failed the error, the module and the command that runs it again. Errors Odoo logged while the update still went through are only noted, as are modules left waiting. It is kept in `logs/update_DATE_TIME/`, as `report.txt`, next to one full log per database (`DATABASE.log`) and, only for a database with errors, those errors alone (`DATABASE.errors.log`). Logs older than a week are compressed, never deleted (`zless`, `zgrep` read them).
+
 ---
 
 ## Backups
@@ -1890,7 +1892,7 @@ ephem-deploy/
 │   └── request-addons-access.sh    ← Generate a deploy key manually
 │
 ├── backups/                        ← Backup files (auto-created)
-└── logs/                           ← Module update logs (auto-created)
+└── logs/                           ← Module updates: a folder per run, with report.txt and one log per database (auto-created)
 ```
 
 ---
